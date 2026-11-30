@@ -11,9 +11,9 @@ from typing import TypedDict
 import click
 
 from runconf_ui import RepoManagerType, RunconfContext, RunconfUIApp, RunconfUIBackend
-from runconf_ui.utils import LogLevels
 from runconf_ui.api.grpc_client import RpcBackend, RpcBackendError
 from runconf_ui.api.grpc_service import run_until_quit, serve
+from runconf_ui.utils import LogLevels
 
 
 class ApparatusDefaults(TypedDict):
