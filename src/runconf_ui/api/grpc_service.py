@@ -638,7 +638,9 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer):
                 reply = _command_response(
                     cmd,
                     ok("Configuration saved; shutting down"),
-                    StringValue(value=str(self._backend.final_save_path)),
+                    # Absolute: the frontend may run in another directory, and
+                    # a relative path would be resolved against its cwd
+                    StringValue(value=str(self._backend.final_save_path.absolute())),
                 )
                 self._publish(shutdown=reply)
                 return reply

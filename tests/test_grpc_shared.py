@@ -232,6 +232,23 @@ def test_closing_a_client_leaves_the_server_running(shared):
     assert bob.get_current_version() == "v2"
 
 
+def test_save_path_is_absolute_when_output_dir_is_relative(shared):
+    """The frontend may run in another directory than the server, so a relative
+    save path would point somewhere else once the frontend resolves it."""
+    _, _, connect = shared
+    client = connect()
+    _open(client)
+    backend = FakeBackend.instances[-1]
+    backend.final_save_dir = Path("shifter-configs/current_config")
+    backend._save_path = Path("np02.data.xml")
+    client.save_config()
+
+    assert client.final_save_path.is_absolute()
+    assert client.final_save_path == (
+        Path.cwd() / "shifter-configs/current_config/np02.data.xml"
+    )
+
+
 def test_saving_shuts_down_every_client(shared):
     service, _, connect = shared
     alice, bob = connect(), connect()
