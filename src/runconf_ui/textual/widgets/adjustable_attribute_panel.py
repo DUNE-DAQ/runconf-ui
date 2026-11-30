@@ -28,6 +28,12 @@ class AdjustableAttributeContainer(Static):
         self._adjust_node = node
         self._group_id = group_id
         self._curr_value = self._init_value = self._adjust_node.node.get()
+        # What we last put in the input box: anything else is a pending edit
+        self._input_text = self._format(self._curr_value)
+
+    @staticmethod
+    def _format(value) -> str:
+        return f"{value:3f}" if isinstance(value, float) else f"{value}"
 
     def compose(self):
         """Compose the attribute container with label, input, and buttons.
@@ -35,10 +41,7 @@ class AdjustableAttributeContainer(Static):
         :returns: A generator yielding child widgets
         """
         node_label = self._adjust_node.label
-        curr_val = self._adjust_node.value
-
-        if isinstance(curr_val, float):
-            curr_val = f"{curr_val:3f}"
+        curr_val = self._input_text
 
         label_widget = Static(
             f"[bold]ID:[/bold] [bold red]{node_label}[/bold red]:",
@@ -94,6 +97,7 @@ class AdjustableAttributeContainer(Static):
         :param new_value: The new value entered by the user
         """
         self._curr_value = new_value
+        self._input_text = self.query_one(Input).value
         self.query_one("#current_value", Static).update(
             self._generate_current_value_text()
         )
@@ -131,10 +135,28 @@ class AdjustableAttributeContainer(Static):
     def update_node(self, node: NodeStatus):
         """Update the displayed node to a new NodeStatus.
 
+        When the value has changed (e.g. another frontend sharing the server set
+        it), show the new value. The input box follows too, unless this user has
+        an unapplied edit in it.
+
         :param node: The new NodeStatus to display
         """
+        old_value = self._adjust_node.value
         self._adjust_node = node
+        if node.value != old_value:
+            self._show_value(node.value)
         self.check_enabled()
+
+    def _show_value(self, value) -> None:
+        self._curr_value = value
+        text = self._format(value)
+        input_box = self.query_one(Input)
+        if input_box.value == self._input_text:
+            input_box.value = text
+        self._input_text = text
+        self.query_one("#current_value", Static).update(
+            self._generate_current_value_text()
+        )
 
     @property
     def interactive(self):

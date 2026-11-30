@@ -19,12 +19,15 @@ from runconfschema import main_controls_pb2 as mc  # noqa: E402
 from runconfschema import runconf_services_pb2_grpc  # noqa: E402
 from runconfschema import state_pb2 as st  # noqa: E402
 from runconfschema.subscription_pb2 import RequestSubscribe  # noqa: E402
-from textual.widgets import Button  # noqa: E402
+from textual.widgets import Button, Input, Static  # noqa: E402
 
 from runconf_ui import RepoManagerType, RunconfContext  # noqa: E402
 from runconf_ui.api import grpc_service  # noqa: E402
 from runconf_ui.api.grpc_client import RpcBackend, RpcBackendError  # noqa: E402
 from runconf_ui.textual.runconf_ui_app import RunconfUIApp  # noqa: E402
+from runconf_ui.textual.widgets.adjustable_attribute_panel import (  # noqa: E402
+    AdjustableAttributeContainer,
+)
 from runconf_ui.textual.widgets.select_file_panel import (  # noqa: E402
     SessionSelect,
     VersionSelect,
@@ -341,6 +344,33 @@ async def test_tui_shows_another_users_changes(shared):
         await _settle(pilot)
         assert app.query_one(SessionSelect).is_blank()
         assert service._revision == revision + 1
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_tui_shows_another_users_adjustable_values(shared):
+    _, _, connect = shared
+    mine, other = connect(), connect()
+    app = RunconfUIApp(mine)  # type: ignore[arg-type]
+
+    async with app.run_test(size=(160, 60)) as pilot:
+        await _settle(pilot)
+        node_id = "crp4__thresh"
+        await _until(pilot, lambda: app.query(f"#{node_id}"))
+        container = app.query_one(f"#{node_id}", AdjustableAttributeContainer)
+        input_box = container.query_one(Input)
+        assert input_box.value == "10"
+
+        # Someone else sets the value: our input and current value follow
+        await asyncio.to_thread(other.set_value, "triggers", node_id, 42)
+        await _until(pilot, lambda: input_box.value == "42")
+        assert "42" in str(container.query_one("#current_value", Static).render())
+
+        # An edit we haven't applied yet is not overwritten
+        input_box.value = "7"
+        await asyncio.to_thread(other.set_value, "triggers", node_id, 43)
+        await _until(pilot, lambda: container._curr_value == 43)
+        assert input_box.value == "7"
 
 
 @pytest.mark.slow
