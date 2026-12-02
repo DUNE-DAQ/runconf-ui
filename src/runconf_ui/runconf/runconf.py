@@ -172,11 +172,11 @@ class _SessionManager:
 
 
 # ---------------------------------------------------------------------------
-# RunconfUIBackend — public API used by the TUI layer
+# Runconf — public API used by the TUI layer
 # ---------------------------------------------------------------------------
 
 
-class RunconfUIBackend:
+class Runconf:
     """Full backend interface for the runconf-ui logical components.
 
     This class manages session/version selection, config lifecycle, state queries,

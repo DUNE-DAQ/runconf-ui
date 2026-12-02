@@ -10,7 +10,7 @@ from typing import TypedDict
 
 import click
 
-from runconf_ui import RepoManagerType, RunconfContext, RunconfUIApp, RunconfUIBackend
+from runconf_ui import RepoManagerType, RunconfContext, RunconfUIApp, Runconf
 from runconf_ui.utils import LogLevels
 
 
@@ -79,7 +79,7 @@ def get_apparatus_defaults(apparatus: str) -> ApparatusDefaults:
     return mapped_defaults
 
 
-def get_exit_msg(backend: RunconfUIBackend) -> str:
+def get_exit_msg(backend: Runconf) -> str:
     """Generate exit message with drunc command for run-control launch.
 
     Quick message to return shortcut for run-control that can be sourced
@@ -230,7 +230,7 @@ def cli(
         log_level=log_level,
     )
 
-    backend = RunconfUIBackend(ctx)
+    backend = Runconf(ctx)
     RunconfUIApp(backend).run()
     print(get_exit_msg(backend))
 
@@ -244,7 +244,7 @@ if __name__ == "__main__":
         output_directory=Path("test-cfg"),
         log_level="INFO",
     )
-    backend_ = RunconfUIBackend(ctx_)
+    backend_ = Runconf(ctx_)
 
     RunconfUIApp(backend_).run()
 

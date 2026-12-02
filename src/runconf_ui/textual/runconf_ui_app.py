@@ -9,7 +9,7 @@ from textual import on, work
 from textual.app import App
 from textual.css.query import DOMQuery
 
-from runconf_ui.runconf import RunconfUIBackend
+from runconf_ui.runconf import Runconf
 from runconf_ui.textual import messages as runconf_msg
 from runconf_ui.textual.screens import (
     CreateScreen,
@@ -57,7 +57,7 @@ class RunconfUIApp(App):
         "help": HelpScreen,
     }
 
-    def __init__(self, backend: RunconfUIBackend, *args, **kwargs):
+    def __init__(self, backend: Runconf, *args, **kwargs):
         """Initialize RunconfUIApp.
 
         :param backend: The RunconfUIBackend instance managing configuration logic

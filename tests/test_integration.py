@@ -10,7 +10,7 @@ is covered adequately by test_adapters.py. These tests focus on:
 import pytest
 from conffwk import Configuration
 
-from runconf_ui import RunconfUIBackend
+from runconf_ui import Runconf
 from runconf_ui.state_tree import (
     ExcludableEntityAdapter,
     Group,
@@ -180,7 +180,7 @@ class TestSystemConfigReaderIntegration:
 class TestDalSave:
     @pytest.fixture
     def backend(self, tmp_config_path, dummy_context):
-        b = RunconfUIBackend(dummy_context)
+        b = Runconf(dummy_context)
         b.set_daq_version(tmp_config_path.parent)
         b.set_daq_session(tmp_config_path)
         b.open_selected_session()
