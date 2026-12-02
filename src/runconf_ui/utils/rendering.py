@@ -44,7 +44,7 @@ class DrawItem:
     label: str
     state: State | None = None
     children: list[DrawItem] = field(default_factory=list)
-    source: Any = None
+    source: NodeStatus | None = None
 
 
 @dataclass
