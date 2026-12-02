@@ -93,18 +93,3 @@ def context_from_boot_request(request: BootRequest) -> RunconfContext:
         ops_url=opt("ops_url"),
         output_directory=Path(request.output_directory or "shifter-configs"),
     )
-
-
-def boot_request_from_context(ctx: RunconfContext) -> BootRequest:
-    """RunconfContext -> BootRequest, for launchers that boot a server remotely."""
-    request = BootRequest(
-        apparatus=ctx.apparatus,
-        manager_type=ctx.repo_type.value,
-        conf_directory=str(ctx.conf_directory),
-        output_directory=str(ctx.output_directory),
-    )
-    for field in ("config_file_name", "base_url", "ops_url"):
-        value = getattr(ctx, field)
-        if value:
-            setattr(request, field, value)
-    return request
