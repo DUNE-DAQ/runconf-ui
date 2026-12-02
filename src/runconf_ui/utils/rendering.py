@@ -15,11 +15,10 @@ Colour scheme:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 from rich.tree import Tree
 
-from runconf_ui.state_tree.traversal import State
+from runconf_ui.state_tree.traversal import NodeStatus, State
 
 _COLOURS: dict[State, str] = {
     State.INCLUDED: "green",
