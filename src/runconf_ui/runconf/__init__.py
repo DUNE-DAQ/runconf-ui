@@ -1,7 +1,7 @@
-from .runconf import RunconfContext, Runconf
+from .runconf import Runconf, RunconfContext
 
 __all__ = [
-    "RunconfContext",
     # Core
     "Runconf",
+    "RunconfContext",
 ]

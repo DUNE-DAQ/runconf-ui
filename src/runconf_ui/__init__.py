@@ -1,5 +1,5 @@
 from .repo_manager import RepoManagerType
-from .runconf import RunconfContext, Runconf
+from .runconf import Runconf, RunconfContext
 from .textual import RunconfUIApp
 
-__all__ = ["RepoManagerType", "RunconfContext", "RunconfUIApp", "Runconf"]
+__all__ = ["RepoManagerType", "Runconf", "RunconfContext", "RunconfUIApp"]

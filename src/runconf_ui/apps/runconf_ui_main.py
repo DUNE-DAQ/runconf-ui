@@ -10,7 +10,7 @@ from typing import TypedDict
 
 import click
 
-from runconf_ui import RepoManagerType, RunconfContext, RunconfUIApp, Runconf
+from runconf_ui import RepoManagerType, Runconf, RunconfContext, RunconfUIApp
 from runconf_ui.utils import LogLevels
 
 
