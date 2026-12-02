@@ -86,6 +86,8 @@ def test_segment_list(consolidated_config):
         "df-02",
         "tp-stream-writer",
         "dfo-01",
+        "dfo-02",
+        "dfo-03",
         "df-01",
         "df-03",
     }
