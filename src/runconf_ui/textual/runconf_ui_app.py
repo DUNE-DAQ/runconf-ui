@@ -9,7 +9,7 @@ from textual import on, work
 from textual.app import App
 from textual.css.query import DOMQuery
 
-from runconf_ui.backend import RunconfUIBackend
+from runconf_ui.runconf import RunconfUIBackend
 from runconf_ui.textual import messages as runconf_msg
 from runconf_ui.textual.screens import (
     CreateScreen,
