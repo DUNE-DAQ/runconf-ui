@@ -18,14 +18,14 @@ This guide walks through the architecture of runconf-ui from the perspective of 
 
 The codebase is also functionally split in half:
 
-- **The backend** — responsible for core logic: opening configurations and repo management. Exposed to the frontend through a single `RunconfUIBackend` class.
+- **The "business" backend** — responsible for core logic: opening configurations and repo management. Exposed to the frontend through a single `Runconf` class.
 - **The Textual frontend** — thin layer that renders state and forwards user interactions to the backend via Textual's `Message` system.
 
 ---
 
 ## The Backend
 
-`RunconfUIBackend` is the central controller. It is initialised with a `RunconfContext` dataclass that carries all necessary boot parameters:
+`Runconf` is the central controller. It is initialised with a `RunconfContext` dataclass that carries all necessary boot parameters:
 
 ```python
 @dataclass
@@ -135,7 +135,7 @@ All factories inherit from `FactoryBase`, which provides `resolve_dals()` for lo
 
 ### The Full Backend Class
 
-`RunconfUIBackend` wraps all of the above and exposes a simple API to the frontend:
+`Runconf` wraps all of the above and exposes a simple API to the frontend:
 
 | Method | Description |
 |---|---|
