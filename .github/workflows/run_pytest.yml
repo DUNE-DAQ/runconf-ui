@@ -53,7 +53,7 @@ jobs:
         run: |
           cd nightly/NFD_DEV* || true
           source env.sh
-          cd pythoncode
+          cd ../..
           git clone https://github.com/DUNE-DAQ/runconfschema.git
           cd runconfschema
           python -m pip install --upgrade pip
