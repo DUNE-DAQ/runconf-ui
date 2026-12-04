@@ -4,7 +4,10 @@ Exceptions
 
 
 # Generic runconf ui exception
-class _RunconfUIException(Exception):
+import grpc
+
+
+class RunconfUIException(Exception):
     """Base exception class for all runconf-ui exceptions."""
 
     ...
@@ -13,21 +16,21 @@ class _RunconfUIException(Exception):
 # ------- State Ops -------- #
 # Set of exceptions for state operations
 # Generic bad state exception, shouldn't be called
-class _RunConfUITreeException(_RunconfUIException):
+class RunConfUITreeException(RunconfUIException):
     """Base exception for tree state operation errors."""
 
     ...
 
 
 # DAL is incompatible for a given property
-class IncompatibleDalException(_RunConfUITreeException):
+class IncompatibleDalException(RunConfUITreeException):
     """Raised when a DAL is incompatible for the given property."""
 
     ...
 
 
 # Generic attribute exception
-class _RunconfUIAttributeException(_RunConfUITreeException):
+class _RunconfUIAttributeException(RunConfUITreeException):
     """Base exception for attribute-related errors."""
 
     ...
@@ -49,7 +52,7 @@ class AttributeValueException(_RunconfUIAttributeException):
 
 # ------- Repo Management -------- #
 # Set of exceptions for repo management
-class _RunConfUIRepoException(_RunconfUIException):
+class _RunConfUIRepoException(RunconfUIException):
     """Base exception for repository management errors."""
 
     ...
@@ -91,7 +94,7 @@ class ConfigBrokenInRepoException(_RunConfUIRepoException):
 
 
 # ------- Configuration Errors -------- #
-class _DaqConfigException(_RunconfUIException):
+class _DaqConfigException(RunconfUIException):
     """Base exception for DAQ configuration errors."""
 
     ...
@@ -115,25 +118,38 @@ class ConfigWriteException(_DaqConfigException):
 
 
 # ------ Lookup exceptions -------- #
-class _NodeException(_RunconfUIException):
+class NodeException(RunconfUIException):
     """Base exception for node lookup errors."""
 
     ...
 
 
-class NodeNotFound(_NodeException):
+class NodeNotFound(NodeException):
     """Raised when a requested node is not found in the tree."""
 
     ...
 
 
-class NodeNotToggleAble(_NodeException):
+class NodeNotToggleAble(NodeException):
     """Raised when attempting to toggle a node that is not toggleable."""
 
     ...
 
 
-class LoggerNotFound(_RunconfUIException):
+class LoggerNotFound(RunconfUIException):
     """Raised when a requested logger is not found."""
 
     ...
+
+# ------
+# gRPC exceptions
+class RunconfGrpcException(RunconfUIException):
+    """Base exception for gRPC-related errors."""
+    ...
+
+class RunconfGrpcAbort(RunconfGrpcException):
+    """Raised to abort a gRPC call with a specific status code and details."""
+
+    def __init__(self, code: grpc.StatusCode, details: str):
+        self.code = code
+        self.details = details
