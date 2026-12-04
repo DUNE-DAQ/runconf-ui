@@ -6,7 +6,7 @@ on:
       - develop
       - patch/*
       - prep-release/*
-      - *feature*
+      - hwallace/feature/client_server
   schedule:
     - cron: '0 0 * * 0-4'  # Every Sunday at midnight UTC
 
