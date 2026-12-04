@@ -47,12 +47,13 @@ jobs:
           dbt-build
           dbt-workarea-env
 
+      # TEMPORARY: Install dependencies for runconfschema and runconf-ui
       - name: Install dependencies
         if: success()
         run: |
           cd nightly/NFD_DEV* || true
           cd pythoncode
-          git clone git@github.com:DUNE-DAQ/runconfschema.git
+          git clone https://github.com/DUNE-DAQ/runconfschema.git
           cd runconfschema
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
