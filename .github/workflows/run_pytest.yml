@@ -52,6 +52,7 @@ jobs:
         if: success()
         run: |
           cd nightly/NFD_DEV* || true
+          source env.sh
           cd pythoncode
           git clone https://github.com/DUNE-DAQ/runconfschema.git
           cd runconfschema
