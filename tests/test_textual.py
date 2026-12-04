@@ -10,7 +10,7 @@ import pytest_asyncio
 from rich.tree import Tree
 from textual.widgets import Button, Select, Static, TabbedContent
 
-from runconf_ui import RepoManagerType, RunconfContext, RunconfUIBackend
+from runconf_ui import RepoManagerType, Runconf, RunconfContext
 from runconf_ui.state_tree import Group, Leaf, NodeStatus, State
 from runconf_ui.textual.runconf_ui_app import RunconfUIApp
 from runconf_ui.textual.screens import (
@@ -69,7 +69,7 @@ def _make_backend(
     adjustable=None,
     config_loaded=False,
 ):
-    b = MagicMock(spec=RunconfUIBackend)
+    b = MagicMock(spec=Runconf)
 
     b.get_daq_versions.return_value = versions or [
         Path("/fake/v1"),

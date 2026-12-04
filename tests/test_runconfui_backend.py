@@ -7,12 +7,12 @@ get_values, save_config) against a real conffwk configuration.
 
 import pytest
 
-from runconf_ui import RunconfUIBackend
+from runconf_ui import Runconf
 
 
 @pytest.fixture(scope="module")
 def backend(tmp_config_path, dummy_context):
-    b = RunconfUIBackend(dummy_context)
+    b = Runconf(dummy_context)
     b.set_daq_version(tmp_config_path.parent)
     b.set_daq_session(tmp_config_path)
     b.open_selected_session()
