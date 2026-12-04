@@ -13,12 +13,12 @@ from runconfschema import (
     subscription_pb2,
 )
 
+from runconf_ui.exceptions import RunconfGrpcAbort, RunconfUIException
+from runconf_ui.runconf import Runconf
+
 from .grpc_helpers import (
     context_from_boot_request,
 )
-from runconf_ui.runconf import Runconf
-from runconf_ui.exceptions import RunconfGrpcAbort, RunconfUIException
-
 
 _EXPECTED_ERRORS = (RunconfUIException, KeyError, ValueError, OSError)
 
