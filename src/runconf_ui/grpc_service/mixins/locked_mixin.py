@@ -1,8 +1,8 @@
 
 import asyncio
-from concurrent import futures
-from typing import Callable
 import functools
+from collections.abc import Callable
+from concurrent import futures
 
 
 class LockedMixin:
