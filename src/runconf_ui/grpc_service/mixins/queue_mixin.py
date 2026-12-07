@@ -8,13 +8,13 @@ from runconfschema.subscription_pb2 import StateUpdate
 
 class QueueMixin:
     """Mixin for gRPC services that manage a queue of publishable state and subscription streams."""
-
-    def __init__(self):
+    
+    def __init__(self, revision_key: str = "runconf-revision"):
         self._subscribers: set[asyncio.Queue[StateUpdate | None]] = set()
         self._revision = 0
         self._pending: list[StateUpdate] = []  # published by the current call
         self.quit_requested = asyncio.Event()
-
+        self.revision_key = revision_key
 
     def publish(self, **update) -> None:
         """Queue an update for every subscriber (sent once the current call is done).
@@ -37,4 +37,3 @@ class QueueMixin:
                     queue.put_nowait(None)
             if update.HasField("shutdown"):
                 self.quit_requested.set()
-

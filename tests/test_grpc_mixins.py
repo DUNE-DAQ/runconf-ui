@@ -204,6 +204,12 @@ class TestRunInThread:
 
 
 class TestQueueMixinInit:
+    def test_default_revision_key(self, queues):
+        assert queues.revision_key == "runconf-revision"
+
+    def test_custom_revision_key(self):
+        assert QueueMixin(revision_key="x-other").revision_key == "x-other"
+
     def test_starts_empty(self, queues):
         assert queues._subscribers == set()
         assert queues._pending == []
