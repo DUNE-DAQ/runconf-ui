@@ -2,7 +2,6 @@
 Mixing gRPC service for object with publishable state and subscription streams
 '''
 import asyncio
-from abc import ABC, abstractmethod
 
 from runconfschema.subscription_pb2 import StateUpdate
 

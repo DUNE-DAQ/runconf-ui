@@ -2,7 +2,6 @@
 Runconf gRPC service implementation. Stub can be found in https://github.com/DUNE-DAQ/runconfschema
 '''
 import asyncio
-import functools
 
 import grpc
 
