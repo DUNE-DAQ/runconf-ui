@@ -52,11 +52,12 @@ jobs:
         if: success()
         run: |
           cd nightly/NFD_DEV* || true
-          cd pythoncode
+          source env.sh
+          cd ../..
           git clone https://github.com/DUNE-DAQ/runconfschema.git
           cd runconfschema
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install .
 
       - name: Install Runconf-ui
         if: success()
