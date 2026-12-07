@@ -107,6 +107,13 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
     @rpc(guard=_BOOTED)
     def initialise(self, request: configuration_access_pb2.RequestInitialisation) -> configuration_access_pb2.Initialisation:
         '''Initializes the Runconf service.'''
+        try:
+            return self._initialisation()
+        except _EXPECTED_ERRORS as e:
+            raise RunconfGrpcAbort(
+                grpc.StatusCode.INTERNAL, f"Cannot read server state: {e}"
+            ) from e
+
 
     @rpc(guard=_BOOTED)
     def select_dropdown(self, request: configuration_access_pb2.DropDownSelection) -> configuration_access_pb2.DropDownUpdate:
