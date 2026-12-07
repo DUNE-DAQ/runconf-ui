@@ -5,6 +5,8 @@ Integration tests boot a real Runconf against the consolidated example config
 provided by conftest.py.
 """
 
+import asyncio
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, sentinel
@@ -13,10 +15,12 @@ import grpc
 import pytest
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.configuration_access_pb2 import Initialisation
+from runconfschema.state_pb2 import ResponseNodeStatus
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
 from runconf_ui.grpc_service import runconf_service as svc_mod
+from runconf_ui.grpc_service.mixins import LockedMixin, QueueMixin
 from runconf_ui.grpc_service.runconf_service import RunconfService
 
 # ---------------------------------------------------------------------------
@@ -88,9 +92,17 @@ def deps(monkeypatch, runconf_cls, backend):
     )
 
 
+def shutdown_executor(service) -> None:
+    executor = getattr(service, "_executor", None)
+    if executor is not None:
+        executor.shutdown(wait=True)
+
+
 @pytest.fixture
 def service():
-    return RunconfService()
+    svc = RunconfService()
+    yield svc
+    shutdown_executor(svc)
 
 
 @pytest.fixture
@@ -435,6 +447,55 @@ class TestBootUnexpectedFailures:
             boot(service, grpc_context)
 
         assert service._runconf is None
+
+
+# ---------------------------------------------------------------------------
+# Mixins wired into the service
+# ---------------------------------------------------------------------------
+
+
+class TestServiceMixins:
+    def test_service_uses_both_mixins(self, service):
+        assert isinstance(service, LockedMixin)
+        assert isinstance(service, QueueMixin)
+
+    def test_lock_is_ready(self, service):
+        assert isinstance(service._lock, asyncio.Lock)
+        assert not service._lock.locked()
+
+    def test_backend_executor_is_set_up(self, service):
+        assert service._executor._max_workers == 1
+
+    def test_subscription_state_is_set_up(self, service):
+        assert service._subscribers == set()
+        assert service._pending == []
+        assert service._revision == 0
+        assert not service.quit_requested.is_set()
+
+    def test_instances_do_not_share_state(self):
+        a, b = RunconfService(), RunconfService()
+        try:
+            assert a._executor is not b._executor
+            assert a._subscribers is not b._subscribers
+            assert a.quit_requested is not b.quit_requested
+        finally:
+            shutdown_executor(a)
+            shutdown_executor(b)
+
+    @pytest.mark.asyncio
+    async def test_run_in_thread_uses_backend_thread(self, service):
+        name = await service.run_in_thread(lambda: threading.current_thread().name)
+
+        assert name.startswith("runconf-backend")
+
+    def test_publish_and_flush_reach_subscribers(self, service):
+        q: asyncio.Queue = asyncio.Queue()
+        service._subscribers.add(q)
+
+        service.publish(nodes=ResponseNodeStatus())
+        service.flush()
+
+        assert q.get_nowait().revision == 1
 
 
 # ---------------------------------------------------------------------------
