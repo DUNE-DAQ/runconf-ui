@@ -30,7 +30,6 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
     def __init__(self):
         '''Constructor for the RunconfService class. Initializes the service.'''
         self._runconf: Runconf|None = None  # Placeholder for the RunconfBackend
-        self._lock = asyncio.Lock()  # Lock for thread-safe operations
 
     # Main Hooks
     def boot(self, request: bootstrap_pb2.BootRequest, context) -> configuration_access_pb2.Initialisation:
