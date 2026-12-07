@@ -16,12 +16,12 @@ import grpc
 import pytest
 import pytest_asyncio
 from grpc import aio
-from runconf_ui.grpc_service.rpc_deco import rpc
 from runconfschema.state_pb2 import ResponseNodeStatus
 from runconfschema.subscription_pb2 import StateUpdate
 
 from runconf_ui.exceptions import RunconfGrpcAbort
 from runconf_ui.grpc_service.mixins import LockedMixin, QueueMixin
+from runconf_ui.grpc_service.rpc_deco import rpc
 
 pytestmark = pytest.mark.asyncio
 
