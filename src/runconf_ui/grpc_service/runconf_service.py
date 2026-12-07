@@ -30,6 +30,8 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
     def __init__(self):
         '''Constructor for the RunconfService class. Initializes the service.'''
         self._runconf: Runconf|None = None  # Placeholder for the RunconfBackend
+        LockedMixin.__init__(self)
+        QueueMixin.__init__(self)
 
     # Main Hooks
     def boot(self, request: bootstrap_pb2.BootRequest, context) -> configuration_access_pb2.Initialisation:
