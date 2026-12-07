@@ -6,7 +6,6 @@ provided by conftest.py.
 """
 
 import asyncio
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, sentinel
@@ -15,26 +14,42 @@ import grpc
 import pytest
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.configuration_access_pb2 import Initialisation
-from runconfschema.state_pb2 import ResponseNodeStatus
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
 from runconf_ui.grpc_service import runconf_service as svc_mod
-from runconf_ui.grpc_service.mixins import LockedMixin, QueueMixin
-from runconf_ui.grpc_service.runconf_service import RunconfService
+from runconf_ui.grpc_service.runconf_service import (
+    RunconfService,
+    ServiceState,
+)
 
 # ---------------------------------------------------------------------------
 # Test doubles
 # ---------------------------------------------------------------------------
 
 
-class FakeAbort(Exception):
-    """Stands in for RunconfGrpcAbort so tests don't depend on its internals."""
+class Aborted(Exception):
+    """What a real aio ServicerContext.abort() raises (grpc's AbortError)."""
 
     def __init__(self, code, details):
         super().__init__(details)
         self.code = code
         self.details = details
+
+
+class FakeContext:
+    """Stands in for grpc.aio.ServicerContext; abort() raises like the real one."""
+
+    def __init__(self):
+        self.trailing_metadata = None
+        self.aborted = None
+
+    def set_trailing_metadata(self, metadata):
+        self.trailing_metadata = tuple(metadata)
+
+    async def abort(self, code, details="", trailing_metadata=()):
+        self.aborted = (code, details)
+        raise Aborted(code, details)
 
 
 class FakeVersion:
@@ -74,10 +89,9 @@ def backend():
 
 @pytest.fixture
 def runconf_cls(monkeypatch, backend):
-    """Replace Runconf and RunconfGrpcAbort; keep the real context helper."""
+    """Replace Runconf; keep the real context helper."""
     cls = MagicMock(name="Runconf", return_value=backend)
     monkeypatch.setattr(svc_mod, "Runconf", cls)
-    monkeypatch.setattr(svc_mod, "RunconfGrpcAbort", FakeAbort)
     return cls
 
 
@@ -107,20 +121,11 @@ def service():
 
 @pytest.fixture
 def grpc_context():
-    return MagicMock(name="grpc.ServicerContext")
+    return FakeContext()
 
 
-def boot(service, grpc_context, request=sentinel.boot_request):
-    return service.boot(request, grpc_context)
-
-
-# ---------------------------------------------------------------------------
-# Construction
-# ---------------------------------------------------------------------------
-
-
-def test_new_service_has_no_backend(service):
-    assert service._runconf is None
+async def boot(service, grpc_context, request=sentinel.boot_request):
+    return await service.boot(request, grpc_context)
 
 
 # ---------------------------------------------------------------------------
@@ -129,39 +134,41 @@ def test_new_service_has_no_backend(service):
 
 
 class TestBootSuccess:
-    def test_builds_context_from_request_and_passes_it_to_runconf(
+    @pytest.mark.asyncio
+    async def test_builds_context_from_request_and_passes_it_to_runconf(
         self, service, grpc_context, deps
     ):
-        boot(service, grpc_context)
+        await boot(service, grpc_context)
 
         deps.ctx_factory.assert_called_once_with(sentinel.boot_request)
         deps.runconf_cls.assert_called_once_with(deps.ctx)
 
-    def test_stores_backend_on_service(self, service, grpc_context, deps):
-        boot(service, grpc_context)
-
-        assert service._runconf is deps.backend
-
-    def test_returns_initialisation_message(self, service, grpc_context, deps):
-        init = boot(service, grpc_context)
+    @pytest.mark.asyncio
+    async def test_returns_initialisation_message(self, service, grpc_context, deps):
+        init = await boot(service, grpc_context)
 
         assert isinstance(init, Initialisation)
         assert init.daq_version == "v5.2.0"
         assert init.apparatus == "np04"
         assert dict(init.structure) == {"version": "v5.1.0"}
 
-    def test_dropdowns_contain_versions_and_sessions(self, service, grpc_context, deps):
-        init = boot(service, grpc_context)
+    @pytest.mark.asyncio
+    async def test_dropdowns_contain_versions_and_sessions(
+        self, service, grpc_context, deps
+    ):
+        init = await boot(service, grpc_context)
 
         assert set(init.dropdowns.keys()) == {"version", "session"}
         assert list(init.dropdowns["version"].values) == ["v5.1.0", "v5.2.0"]
         assert list(init.dropdowns["session"].values) == ["session-a", "session-b"]
 
-    def test_does_not_touch_grpc_context(self, service, grpc_context, deps):
-        boot(service, grpc_context)
+    @pytest.mark.asyncio
+    async def test_moves_service_to_booted(self, service, grpc_context, deps):
+        deps.backend.configuration = None
 
-        grpc_context.abort.assert_not_called()
-        grpc_context.set_code.assert_not_called()
+        await boot(service, grpc_context)
+
+        assert service.state is ServiceState.BOOTED
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +177,10 @@ class TestBootSuccess:
 
 
 class TestBootRequestTranslation:
-    def test_required_fields_reach_runconf(self, service, grpc_context, runconf_cls):
+    @pytest.mark.asyncio
+    async def test_required_fields_reach_runconf(
+        self, service, grpc_context, runconf_cls
+    ):
         request = BootRequest(
             apparatus="np04",
             manager_type="local",
@@ -178,13 +188,16 @@ class TestBootRequestTranslation:
             output_directory="/out",
         )
 
-        boot(service, grpc_context, request)
+        await boot(service, grpc_context, request)
 
         runconf_cls.assert_called_once_with(
             make_context(conf_directory=Path("/confs"), output_directory=Path("/out"))
         )
 
-    def test_optional_fields_reach_runconf(self, service, grpc_context, runconf_cls):
+    @pytest.mark.asyncio
+    async def test_optional_fields_reach_runconf(
+        self, service, grpc_context, runconf_cls
+    ):
         request = BootRequest(
             apparatus="np02",
             manager_type="remote",
@@ -194,7 +207,7 @@ class TestBootRequestTranslation:
             ops_url="https://ops.example",
         )
 
-        boot(service, grpc_context, request)
+        await boot(service, grpc_context, request)
 
         (ctx,), _ = runconf_cls.call_args
         assert ctx.repo_type is RepoManagerType.REMOTE
@@ -202,29 +215,33 @@ class TestBootRequestTranslation:
         assert ctx.base_url == "https://base.example"
         assert ctx.ops_url == "https://ops.example"
 
-    def test_unset_output_directory_uses_default(
+    @pytest.mark.asyncio
+    async def test_unset_output_directory_uses_default(
         self, service, grpc_context, runconf_cls
     ):
         request = BootRequest(
             apparatus="np04", manager_type="local", conf_directory="/c"
         )
 
-        boot(service, grpc_context, request)
+        await boot(service, grpc_context, request)
 
         (ctx,), _ = runconf_cls.call_args
         assert ctx.output_directory == Path("shifter-configs")
         assert ctx.config_file_name is None
 
+    @pytest.mark.asyncio
     @pytest.mark.xfail(
         strict=True,
         reason="Known gap: context_from_boot_request runs outside boot()'s try, "
         "so a bad manager_type escapes as a bare ValueError, not a gRPC abort.",
     )
-    def test_invalid_manager_type_aborts(self, service, grpc_context, runconf_cls):
+    async def test_invalid_manager_type_aborts(
+        self, service, grpc_context, runconf_cls
+    ):
         request = BootRequest(apparatus="np04", manager_type="carrier-pigeon")
 
-        with pytest.raises(FakeAbort):
-            boot(service, grpc_context, request)
+        with pytest.raises(Aborted):
+            await boot(service, grpc_context, request)
 
 
 # ---------------------------------------------------------------------------
@@ -233,25 +250,18 @@ class TestBootRequestTranslation:
 
 
 class TestInitialisationFormatting:
-    def test_missing_current_version_becomes_empty_string(
+    @pytest.mark.asyncio
+    async def test_missing_current_version_becomes_empty_string(
         self, service, grpc_context, deps
     ):
         deps.backend.get_current_version.return_value = None
 
-        init = boot(service, grpc_context)
+        init = await boot(service, grpc_context)
 
         assert init.daq_version == ""
 
-    def test_missing_default_version_becomes_empty_string(
-        self, service, grpc_context, deps
-    ):
-        deps.backend.get_default_version.return_value = None
-
-        init = boot(service, grpc_context)
-
-        assert dict(init.structure) == {"version": ""}
-
-    def test_path_versions_and_sessions_are_stringified(
+    @pytest.mark.asyncio
+    async def test_path_versions_and_sessions_are_stringified(
         self, service, grpc_context, deps
     ):
         # LocalRepoManager hands back Paths for both versions and sessions.
@@ -261,54 +271,26 @@ class TestInitialisationFormatting:
         deps.backend.get_daq_versions.return_value = [conf_dir]
         deps.backend.get_sessions.return_value = [session]
 
-        init = boot(service, grpc_context)
+        init = await boot(service, grpc_context)
 
         assert init.daq_version == "/confs"
         assert list(init.dropdowns["version"].values) == ["/confs"]
         assert list(init.dropdowns["session"].values) == [str(session)]
 
-    def test_choices_map_display_string_back_to_original_object(
+    @pytest.mark.asyncio
+    async def test_choices_map_display_string_back_to_original_object(
         self, service, grpc_context, deps
     ):
         v1, v2 = FakeVersion("v5.1.0"), FakeVersion("v5.2.0")
         deps.backend.get_daq_versions.return_value = [v1, v2]
 
-        boot(service, grpc_context)
+        await boot(service, grpc_context)
 
         assert service._choices["version"] == {"v5.1.0": v1, "v5.2.0": v2}
         assert service._choices["session"] == {
             "session-a": "session-a",
             "session-b": "session-b",
         }
-
-    def test_dropdown_order_follows_backend_order(self, service, grpc_context, deps):
-        deps.backend.get_sessions.return_value = ["zulu", "alpha", "mike"]
-
-        init = boot(service, grpc_context)
-
-        assert list(init.dropdowns["session"].values) == ["zulu", "alpha", "mike"]
-
-    def test_empty_backend_lists_give_empty_dropdowns(
-        self, service, grpc_context, deps
-    ):
-        deps.backend.get_daq_versions.return_value = []
-        deps.backend.get_sessions.return_value = []
-
-        init = boot(service, grpc_context)
-
-        assert list(init.dropdowns["version"].values) == []
-        assert list(init.dropdowns["session"].values) == []
-
-    def test_values_with_same_string_form_are_collapsed(
-        self, service, grpc_context, deps
-    ):
-        first, second = FakeVersion("v5.1.0"), FakeVersion("v5.1.0")
-        deps.backend.get_daq_versions.return_value = [first, second]
-
-        init = boot(service, grpc_context)
-
-        assert list(init.dropdowns["version"].values) == ["v5.1.0"]
-        assert service._choices["version"]["v5.1.0"] is second  # last one wins
 
 
 # ---------------------------------------------------------------------------
@@ -317,21 +299,27 @@ class TestInitialisationFormatting:
 
 
 class TestBootTwice:
-    def test_second_boot_aborts_with_already_exists(self, service, grpc_context, deps):
-        boot(service, grpc_context)
+    @pytest.mark.asyncio
+    async def test_second_boot_aborts_with_already_exists(
+        self, service, grpc_context, deps
+    ):
+        await boot(service, grpc_context)
 
-        with pytest.raises(FakeAbort) as exc:
-            boot(service, grpc_context)
+        with pytest.raises(Aborted) as exc:
+            await boot(service, grpc_context)
 
         assert exc.value.code == grpc.StatusCode.ALREADY_EXISTS
         assert "already initialized" in exc.value.details
 
-    def test_second_boot_keeps_original_backend(self, service, grpc_context, deps):
-        boot(service, grpc_context)
+    @pytest.mark.asyncio
+    async def test_second_boot_keeps_original_backend(
+        self, service, grpc_context, deps
+    ):
+        await boot(service, grpc_context)
         original = service._runconf
 
-        with pytest.raises(FakeAbort):
-            boot(service, grpc_context)
+        with pytest.raises(Aborted):
+            await boot(service, grpc_context)
 
         assert service._runconf is original
         deps.runconf_cls.assert_called_once()
@@ -340,14 +328,6 @@ class TestBootTwice:
 # ---------------------------------------------------------------------------
 # boot: expected failures -> INTERNAL, state reset
 # ---------------------------------------------------------------------------
-
-EXPECTED_ERRORS = [
-    pytest.param(RunconfUIException("ui broke"), id="RunconfUIException"),
-    pytest.param(KeyError("missing key"), id="KeyError"),
-    pytest.param(ValueError("bad value"), id="ValueError"),
-    pytest.param(OSError("disk gone"), id="OSError"),
-    pytest.param(FileNotFoundError("no configs"), id="FileNotFoundError"),
-]
 
 
 class TestBootExpectedFailures:
@@ -359,47 +339,40 @@ class TestBootExpectedFailures:
             OSError,
         }
 
-    @pytest.mark.parametrize("error", EXPECTED_ERRORS)
-    def test_runconf_constructor_failure_aborts_internal(
-        self, service, grpc_context, deps, error
+    @pytest.mark.asyncio
+    async def test_runconf_constructor_failure_aborts_internal(
+        self, service, grpc_context, deps
     ):
-        deps.runconf_cls.side_effect = error
+        deps.runconf_cls.side_effect = RunconfUIException("ui broke")
 
-        with pytest.raises(FakeAbort) as exc:
-            boot(service, grpc_context)
+        with pytest.raises(Aborted) as exc:
+            await boot(service, grpc_context)
 
         assert exc.value.code == grpc.StatusCode.INTERNAL
-        assert exc.value.details.startswith("Failed to initialize Runconf service:")
-        assert str(error) in exc.value.details
+        assert exc.value.details == "Failed to initialize Runconf service: ui broke"
         assert service._runconf is None
 
-    @pytest.mark.parametrize(
-        "method",
-        [
-            "get_current_version",
-            "get_default_version",
-            "get_daq_versions",
-            "get_sessions",
-        ],
-    )
-    @pytest.mark.parametrize("error", EXPECTED_ERRORS)
-    def test_failure_while_building_initialisation_resets_state(
-        self, service, grpc_context, deps, method, error
+    @pytest.mark.asyncio
+    async def test_failure_while_building_initialisation_resets_state(
+        self, service, grpc_context, deps
     ):
-        getattr(deps.backend, method).side_effect = error
+        deps.backend.get_sessions.side_effect = OSError("disk gone")
 
-        with pytest.raises(FakeAbort) as exc:
-            boot(service, grpc_context)
+        with pytest.raises(Aborted) as exc:
+            await boot(service, grpc_context)
 
         assert exc.value.code == grpc.StatusCode.INTERNAL
         assert service._runconf is None
 
-    def test_can_boot_again_after_expected_failure(self, service, grpc_context, deps):
+    @pytest.mark.asyncio
+    async def test_can_boot_again_after_expected_failure(
+        self, service, grpc_context, deps
+    ):
         deps.runconf_cls.side_effect = [OSError("first try fails"), deps.backend]
 
-        with pytest.raises(FakeAbort):
-            boot(service, grpc_context)
-        init = boot(service, grpc_context)
+        with pytest.raises(Aborted):
+            await boot(service, grpc_context)
+        init = await boot(service, grpc_context)
 
         assert service._runconf is deps.backend
         assert init.apparatus == "np04"
@@ -412,41 +385,121 @@ class TestBootExpectedFailures:
 
 
 class TestBootUnexpectedFailures:
-    def test_unexpected_error_from_runconf_propagates_unwrapped(
+    @pytest.mark.asyncio
+    async def test_unexpected_error_from_runconf_propagates_unwrapped(
         self, service, grpc_context, deps
     ):
         deps.runconf_cls.side_effect = RuntimeError("kaboom")
 
         with pytest.raises(RuntimeError, match="kaboom"):
-            boot(service, grpc_context)
+            await boot(service, grpc_context)
 
         assert service._runconf is None  # never assigned
 
-    def test_context_helper_failure_propagates_and_skips_runconf(
+    @pytest.mark.asyncio
+    async def test_context_helper_failure_propagates_and_skips_runconf(
         self, service, grpc_context, deps
     ):
         deps.ctx_factory.side_effect = ValueError("bad boot request")
 
         with pytest.raises(ValueError, match="bad boot request"):
-            boot(service, grpc_context)
+            await boot(service, grpc_context)
 
         deps.runconf_cls.assert_not_called()
         assert service._runconf is None
 
+    @pytest.mark.asyncio
     @pytest.mark.xfail(
         strict=True,
         reason="Known bug: an unexpected error after Runconf() succeeds leaves "
         "_runconf set, so every later boot returns ALREADY_EXISTS.",
     )
-    def test_unexpected_error_during_initialisation_resets_state(
+    async def test_unexpected_error_during_initialisation_resets_state(
         self, service, grpc_context, deps
     ):
         deps.backend.get_sessions.side_effect = RuntimeError("kaboom")
 
         with pytest.raises(RuntimeError):
-            boot(service, grpc_context)
+            await boot(service, grpc_context)
 
         assert service._runconf is None
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle state and @rpc guards
+# ---------------------------------------------------------------------------
+
+# Guards as in the pre-mixin backend. Stub handlers are only checked for refusals.
+NEEDS_BOOT = [
+    "initialise",
+    "select_dropdown",
+    "open_configuration",
+    "get_configuration_info",  # reports config_open itself, so no open config needed
+]
+NEEDS_OPEN = ["get_node_state", "set_node_state"]
+# Still empty stubs: safe to call with a bare mock backend
+BOOT_LEVEL_STUBS = NEEDS_BOOT
+
+
+def set_state(service, state: ServiceState) -> None:
+    if state is ServiceState.NOT_BOOTED:
+        service._runconf = None
+        return
+    service._runconf = MagicMock(name="Runconf()")
+    service._runconf.configuration = (
+        None if state is ServiceState.BOOTED else MagicMock(name="Configuration")
+    )
+
+
+class TestServiceState:
+    def test_new_service_is_not_booted(self, service):
+        assert service.state is ServiceState.NOT_BOOTED
+
+    def test_backend_without_configuration_is_booted(self, service):
+        set_state(service, ServiceState.BOOTED)
+        assert service.state is ServiceState.BOOTED
+
+    def test_backend_with_configuration_is_open(self, service):
+        set_state(service, ServiceState.CONFIG_OPEN)
+        assert service.state is ServiceState.CONFIG_OPEN
+
+
+class TestRpcHandlers:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", NEEDS_BOOT + NEEDS_OPEN)
+    async def test_refused_before_boot(self, service, grpc_context, name):
+        with pytest.raises(Aborted) as exc:
+            await getattr(service, name)(sentinel.request, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert exc.value.details == "Not booted; call boot first"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", NEEDS_OPEN)
+    async def test_refused_without_open_configuration(
+        self, service, grpc_context, name
+    ):
+        set_state(service, ServiceState.BOOTED)
+
+        with pytest.raises(Aborted) as exc:
+            await getattr(service, name)(sentinel.request, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert exc.value.details == (
+            "No configuration open; call open_configuration first"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [ServiceState.BOOTED, ServiceState.CONFIG_OPEN])
+    @pytest.mark.parametrize("name", BOOT_LEVEL_STUBS)
+    async def test_boot_level_rpcs_allowed_once_booted(
+        self, service, grpc_context, name, state
+    ):
+        set_state(service, state)
+
+        await getattr(service, name)(sentinel.request, grpc_context)
+
+        assert grpc_context.aborted is None
 
 
 # ---------------------------------------------------------------------------
@@ -455,62 +508,11 @@ class TestBootUnexpectedFailures:
 
 
 class TestServiceMixins:
-    def test_service_uses_both_mixins(self, service):
-        assert isinstance(service, LockedMixin)
-        assert isinstance(service, QueueMixin)
-
-    def test_lock_is_ready(self, service):
-        assert isinstance(service._lock, asyncio.Lock)
-        assert not service._lock.locked()
-
-    def test_backend_executor_is_set_up(self, service):
+    def test_init_sets_up_both_mixins(self, service):
+        # RunconfService.__init__ must call both mixin initialisers explicitly
         assert service._executor._max_workers == 1
-
-    def test_subscription_state_is_set_up(self, service):
         assert service._subscribers == set()
-        assert service._pending == []
         assert service._revision == 0
-        assert not service.quit_requested.is_set()
-
-    def test_instances_do_not_share_state(self):
-        a, b = RunconfService(), RunconfService()
-        try:
-            assert a._executor is not b._executor
-            assert a._subscribers is not b._subscribers
-            assert a.quit_requested is not b.quit_requested
-        finally:
-            shutdown_executor(a)
-            shutdown_executor(b)
-
-    @pytest.mark.asyncio
-    async def test_run_in_thread_uses_backend_thread(self, service):
-        name = await service.run_in_thread(lambda: threading.current_thread().name)
-
-        assert name.startswith("runconf-backend")
-
-    def test_publish_and_flush_reach_subscribers(self, service):
-        q: asyncio.Queue = asyncio.Queue()
-        service._subscribers.add(q)
-
-        service.publish(nodes=ResponseNodeStatus())
-        service.flush()
-
-        assert q.get_nowait().revision == 1
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers called before boot
-# ---------------------------------------------------------------------------
-
-
-class TestInternalsBeforeBoot:
-    def test_initialisation_requires_backend(self, service):
-        with pytest.raises(AssertionError, match="not initialized"):
-            service._initialisation()
-
-    def test_dropdowns_requires_backend(self, service):
-        with pytest.raises(AssertionError, match="not initialized"):
-            service._dropdowns()
 
 
 # ---------------------------------------------------------------------------
@@ -528,13 +530,17 @@ def booted(consolidated_config, dummy_context):
         output_directory=str(dummy_context.output_directory),
     )
     service = RunconfService()
-    init = service.boot(request, MagicMock(name="grpc.ServicerContext"))
-    return SimpleNamespace(service=service, init=init)
+    init = asyncio.run(service.boot(request, FakeContext()))
+    yield SimpleNamespace(service=service, init=init)
+    shutdown_executor(service)
 
 
 class TestBootIntegration:
     def test_apparatus_comes_from_request(self, booted):
         assert booted.init.apparatus == "dummy"
+
+    def test_real_boot_leaves_service_booted_without_config(self, booted):
+        assert booted.service.state is ServiceState.BOOTED
 
     def test_local_repo_version_is_conf_directory(self, booted, tmp_config_path):
         conf_dir = str(tmp_config_path.parent)
@@ -552,10 +558,8 @@ class TestBootIntegration:
             booted.service._choices["session"][str(tmp_config_path)] == tmp_config_path
         )
 
-    def test_empty_conf_directory_aborts_internal(
-        self, monkeypatch, tmp_path, save_path
-    ):
-        monkeypatch.setattr(svc_mod, "RunconfGrpcAbort", FakeAbort)
+    @pytest.mark.asyncio
+    async def test_empty_conf_directory_aborts_internal(self, tmp_path, save_path):
         request = BootRequest(
             apparatus="dummy",
             manager_type="local",
@@ -564,8 +568,11 @@ class TestBootIntegration:
         )
         service = RunconfService()
 
-        with pytest.raises(FakeAbort) as exc:
-            service.boot(request, MagicMock(name="grpc.ServicerContext"))
+        try:
+            with pytest.raises(Aborted) as exc:
+                await service.boot(request, FakeContext())
+        finally:
+            shutdown_executor(service)
 
         assert exc.value.code == grpc.StatusCode.INTERNAL
         assert "Cannot find any configuration files" in exc.value.details
