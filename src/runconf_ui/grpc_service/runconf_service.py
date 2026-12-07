@@ -1,6 +1,7 @@
 '''
 Runconf gRPC service implementation. Stub can be found in https://github.com/DUNE-DAQ/runconfschema
 '''
+
 import grpc
 
 # Schema imports
@@ -19,14 +20,17 @@ from runconf_ui.runconf import Runconf
 from .grpc_helpers import (
     context_from_boot_request,
 )
+from .mixins import LockedMixin, QueueMixin
 
 _EXPECTED_ERRORS = (RunconfUIException, KeyError, ValueError, OSError)
 
 # TODO Change this name
-class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer):
+class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMixin, QueueMixin):
     def __init__(self):
         '''Constructor for the RunconfService class. Initializes the service.'''
         self._runconf: Runconf|None = None  # Placeholder for the RunconfBackend
+        LockedMixin.__init__(self)
+        QueueMixin.__init__(self)
 
     # Main Hooks
     def boot(self, request: bootstrap_pb2.BootRequest, context) -> configuration_access_pb2.Initialisation:
