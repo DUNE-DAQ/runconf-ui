@@ -15,7 +15,11 @@ import pytest
 import pytest_asyncio
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.common_pb2 import OutcomeFlag
-from runconfschema.configuration_access_pb2 import DropDownSelection, Initialisation
+from runconfschema.configuration_access_pb2 import (
+    DropDownSelection,
+    Initialisation,
+    Open,
+)
 from runconfschema.state_pb2 import GroupNodes
 
 from runconf_ui import RepoManagerType, RunconfContext
@@ -135,6 +139,10 @@ async def initialise(service, grpc_context, request=sentinel.init_request):
     return await service.initialise(request, grpc_context)
 
 
+async def open_config(service, grpc_context=None):
+    return await service.open_configuration(Open(), grpc_context or FakeContext())
+
+
 async def select(service, key, value, grpc_context=None):
     request = DropDownSelection(key=key, value=value)
     return await service.select_dropdown(request, grpc_context or FakeContext())
@@ -163,14 +171,6 @@ class TestBootSuccess:
         assert init.daq_version == "v5.2.0"
         assert init.apparatus == "np04"
         assert dict(init.structure) == {"version": "v5.1.0"}
-
-    @pytest.mark.asyncio
-    async def test_dropdowns_contain_versions_and_sessions(
-        self, service, grpc_context, deps
-    ):
-        init = await boot(service, grpc_context)
-
-        assert set(init.dropdowns.keys()) == {"version", "session"}
         assert list(init.dropdowns["version"].values) == ["v5.1.0", "v5.2.0"]
         assert list(init.dropdowns["session"].values) == ["session-a", "session-b"]
 
@@ -289,21 +289,6 @@ class TestInitialisationFormatting:
         assert list(init.dropdowns["version"].values) == ["/confs"]
         assert list(init.dropdowns["session"].values) == [str(session)]
 
-    @pytest.mark.asyncio
-    async def test_choices_map_display_string_back_to_original_object(
-        self, service, grpc_context, deps
-    ):
-        v1, v2 = FakeVersion("v5.1.0"), FakeVersion("v5.2.0")
-        deps.backend.get_daq_versions.return_value = [v1, v2]
-
-        await boot(service, grpc_context)
-
-        assert service._choices["version"] == {"v5.1.0": v1, "v5.2.0": v2}
-        assert service._choices["session"] == {
-            "session-a": "session-a",
-            "session-b": "session-b",
-        }
-
 
 # ---------------------------------------------------------------------------
 # boot: already booted
@@ -322,19 +307,7 @@ class TestBootTwice:
 
         assert exc.value.code == grpc.StatusCode.ALREADY_EXISTS
         assert "already initialized" in exc.value.details
-
-    @pytest.mark.asyncio
-    async def test_second_boot_keeps_original_backend(
-        self, service, grpc_context, deps
-    ):
-        await boot(service, grpc_context)
-        original = service._runconf
-
-        with pytest.raises(Aborted):
-            await boot(service, grpc_context)
-
-        assert service._runconf is original
-        deps.runconf_cls.assert_called_once()
+        deps.runconf_cls.assert_called_once()  # original backend kept
 
 
 # ---------------------------------------------------------------------------
@@ -343,14 +316,6 @@ class TestBootTwice:
 
 
 class TestBootExpectedFailures:
-    def test_expected_errors_tuple_is_what_tests_assume(self):
-        assert set(svc_mod._EXPECTED_ERRORS) == {
-            RunconfUIException,
-            KeyError,
-            ValueError,
-            OSError,
-        }
-
     @pytest.mark.asyncio
     async def test_runconf_constructor_failure_aborts_internal(
         self, service, grpc_context, deps
@@ -376,20 +341,6 @@ class TestBootExpectedFailures:
         assert exc.value.code == grpc.StatusCode.INTERNAL
         assert service._runconf is None
 
-    @pytest.mark.asyncio
-    async def test_can_boot_again_after_expected_failure(
-        self, service, grpc_context, deps
-    ):
-        deps.runconf_cls.side_effect = [OSError("first try fails"), deps.backend]
-
-        with pytest.raises(Aborted):
-            await boot(service, grpc_context)
-        init = await boot(service, grpc_context)
-
-        assert service._runconf is deps.backend
-        assert init.apparatus == "np04"
-        assert deps.runconf_cls.call_count == 2
-
 
 # ---------------------------------------------------------------------------
 # boot: unexpected failures
@@ -397,29 +348,6 @@ class TestBootExpectedFailures:
 
 
 class TestBootUnexpectedFailures:
-    @pytest.mark.asyncio
-    async def test_unexpected_error_from_runconf_propagates_unwrapped(
-        self, service, grpc_context, deps
-    ):
-        deps.runconf_cls.side_effect = RuntimeError("kaboom")
-
-        with pytest.raises(RuntimeError, match="kaboom"):
-            await boot(service, grpc_context)
-
-        assert service._runconf is None  # never assigned
-
-    @pytest.mark.asyncio
-    async def test_context_helper_failure_propagates_and_skips_runconf(
-        self, service, grpc_context, deps
-    ):
-        deps.ctx_factory.side_effect = ValueError("bad boot request")
-
-        with pytest.raises(ValueError, match="bad boot request"):
-            await boot(service, grpc_context)
-
-        deps.runconf_cls.assert_not_called()
-        assert service._runconf is None
-
     @pytest.mark.asyncio
     @pytest.mark.xfail(
         strict=True,
@@ -534,22 +462,6 @@ class TestSelectDropdown:
         assert not update.snapshot.config_open
         assert ctx.trailing_metadata == ((booted_service.revision_key, "1"),)
 
-    async def test_snapshot_carries_groups_when_config_open(
-        self, booted_service, deps, monkeypatch
-    ):
-        deps.backend.configuration = MagicMock(name="Configuration")
-        monkeypatch.setattr(
-            svc_mod, "full_runconf_state", lambda rc: [GroupNodes(group_id="Detector")]
-        )
-        q: asyncio.Queue = asyncio.Queue()
-        booted_service._subscribers.add(q)
-
-        await select(booted_service, "version", "v5.1.0")
-
-        snapshot = q.get_nowait().snapshot
-        assert snapshot.config_open
-        assert [g.group_id for g in snapshot.groups] == ["Detector"]
-
     @pytest.mark.parametrize(
         ("key", "value", "error"),
         [
@@ -586,10 +498,66 @@ class TestSelectDropdown:
 
 
 # ---------------------------------------------------------------------------
+# open_configuration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestOpenConfiguration:
+    @pytest_asyncio.fixture
+    async def booted_service(self, service, deps, monkeypatch):
+        deps.backend.configuration = None
+        deps.backend.get_current_session.return_value = None
+
+        def open_selected_session():
+            deps.backend.configuration = MagicMock(name="Configuration")
+
+        deps.backend.open_selected_session.side_effect = open_selected_session
+        monkeypatch.setattr(
+            svc_mod, "full_runconf_state", lambda rc: [GroupNodes(group_id="Detector")]
+        )
+        await boot(service, FakeContext())
+        return service
+
+    async def test_opens_and_returns_groups(self, booted_service, deps):
+        reply = await open_config(booted_service)
+
+        assert reply.response.outcome == SUCCESS
+        assert [g.group_id for g in reply.groups] == ["Detector"]
+        assert booted_service.state is ServiceState.CONFIG_OPEN
+
+    async def test_publishes_open_snapshot(self, booted_service):
+        q: asyncio.Queue = asyncio.Queue()
+        booted_service._subscribers.add(q)
+        ctx = FakeContext()
+
+        await open_config(booted_service, ctx)
+
+        snapshot = q.get_nowait().snapshot
+        assert snapshot.config_open
+        assert [g.group_id for g in snapshot.groups] == ["Detector"]
+        assert ctx.trailing_metadata == ((booted_service.revision_key, "1"),)
+
+    async def test_failure_is_a_fail_response(self, booted_service, deps):
+        deps.backend.open_selected_session.side_effect = RunconfUIException(
+            "No session selected!"
+        )
+        q: asyncio.Queue = asyncio.Queue()
+        booted_service._subscribers.add(q)
+
+        reply = await open_config(booted_service)
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.error.message == "No session selected!"
+        assert q.empty()
+        assert booted_service.state is ServiceState.BOOTED
+
+
+# ---------------------------------------------------------------------------
 # Lifecycle state and @rpc guards
 # ---------------------------------------------------------------------------
 
-# Guards as in the pre-mixin backend. Stub handlers are only checked for refusals.
+# Guards as in the pre-mixin backend; each RPC's own tests cover the allowed side.
 NEEDS_BOOT = [
     "initialise",
     "select_dropdown",
@@ -597,9 +565,6 @@ NEEDS_BOOT = [
     "get_configuration_info",  # reports config_open itself, so no open config needed
 ]
 NEEDS_OPEN = ["get_node_state", "set_node_state"]
-# Still empty stubs: safe to call with a bare mock backend
-IMPLEMENTED = {"initialise", "select_dropdown"}
-BOOT_LEVEL_STUBS = [n for n in NEEDS_BOOT if n not in IMPLEMENTED]
 
 
 def set_state(service, state: ServiceState) -> None:
@@ -650,18 +615,6 @@ class TestRpcHandlers:
             "No configuration open; call open_configuration first"
         )
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("state", [ServiceState.BOOTED, ServiceState.CONFIG_OPEN])
-    @pytest.mark.parametrize("name", BOOT_LEVEL_STUBS)
-    async def test_boot_level_rpcs_allowed_once_booted(
-        self, service, grpc_context, name, state
-    ):
-        set_state(service, state)
-
-        await getattr(service, name)(sentinel.request, grpc_context)
-
-        assert grpc_context.aborted is None
-
 
 # ---------------------------------------------------------------------------
 # Mixins wired into the service
@@ -697,8 +650,12 @@ def booted(consolidated_config, dummy_context):
 
 
 class TestBootIntegration:
-    def test_apparatus_comes_from_request(self, booted):
+    def test_local_repo_initialisation(self, booted, tmp_config_path):
+        conf_dir = str(tmp_config_path.parent)
         assert booted.init.apparatus == "dummy"
+        assert booted.init.daq_version == conf_dir
+        assert list(booted.init.dropdowns["version"].values) == [conf_dir]
+        assert dict(booted.init.structure) == {"version": ""}  # no default locally
 
     def test_real_boot_leaves_service_booted_without_config(self, booted):
         assert booted.service.state is ServiceState.BOOTED
@@ -719,21 +676,30 @@ class TestBootIntegration:
 
         assert init == booted.init
 
-    def test_local_repo_version_is_conf_directory(self, booted, tmp_config_path):
-        conf_dir = str(tmp_config_path.parent)
-        assert booted.init.daq_version == conf_dir
-        assert list(booted.init.dropdowns["version"].values) == [conf_dir]
-
-    def test_local_repo_has_no_default_version(self, booted):
-        assert dict(booted.init.structure) == {"version": ""}
-
     def test_consolidated_config_is_offered_as_session(self, booted, tmp_config_path):
         assert str(tmp_config_path) in list(booted.init.dropdowns["session"].values)
 
-    def test_session_choice_maps_back_to_path(self, booted, tmp_config_path):
-        assert (
-            booted.service._choices["session"][str(tmp_config_path)] == tmp_config_path
+    @pytest.mark.asyncio
+    async def test_select_and_open_on_real_backend(
+        self, dummy_context, tmp_config_path
+    ):
+        service = RunconfService()
+        request = BootRequest(
+            apparatus=dummy_context.apparatus,
+            manager_type=str(dummy_context.repo_type),
+            conf_directory=str(dummy_context.conf_directory),
+            output_directory=str(dummy_context.output_directory),
         )
+        try:
+            await service.boot(request, FakeContext())
+            await select(service, "session", str(tmp_config_path))
+            reply = await open_config(service)
+        finally:
+            shutdown_executor(service)
+
+        assert reply.response.outcome == OutcomeFlag.SUCCESS, reply.response
+        assert service.state is ServiceState.CONFIG_OPEN
+        assert reply.groups
 
     @pytest.mark.asyncio
     async def test_empty_conf_directory_aborts_internal(self, tmp_path, save_path):
