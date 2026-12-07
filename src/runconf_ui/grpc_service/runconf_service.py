@@ -2,6 +2,8 @@
 Runconf gRPC service implementation. Stub can be found in https://github.com/DUNE-DAQ/runconfschema
 '''
 
+from enum import Enum, auto
+
 import grpc
 
 # Schema imports
@@ -21,9 +23,53 @@ from .grpc_helpers import (
     context_from_boot_request,
 )
 from .mixins import LockedMixin, QueueMixin
+from .rpc_deco import Guard, rpc
 
 _EXPECTED_ERRORS = (RunconfUIException, KeyError, ValueError, OSError)
 
+
+# ---- FSM ---- #
+# Very simple FSM, lets us protect calls that require the backend to be booted/open configuration
+
+class ServiceState(Enum):
+    """Where the service is in its lifecycle (derived from the backend, see RunconfService.state)."""
+
+    NOT_BOOTED = auto()
+    BOOTED = auto()
+    CONFIG_OPEN = auto()
+
+
+# Why a call is refused, keyed by the state the service is actually in
+_REFUSAL = {
+    ServiceState.NOT_BOOTED: "Not booted; call boot first",
+    ServiceState.BOOTED: "No configuration open; call open_configuration first",
+}
+
+
+def requires(
+    *allowed: ServiceState,
+    code: grpc.StatusCode = grpc.StatusCode.FAILED_PRECONDITION,
+    details: str | None = None,
+) -> Guard:
+    """@rpc guard: refuse the call unless the service is in one of ``allowed``."""
+
+    def guard(service: "RunconfService") -> None:
+        state = service.state
+        if state not in allowed:
+            raise RunconfGrpcAbort(code=code, details=details or _REFUSAL[state])
+
+    return guard
+
+
+_NOT_BOOTED = requires(
+    ServiceState.NOT_BOOTED,
+    code=grpc.StatusCode.ALREADY_EXISTS,
+    details="Runconf service is already initialized.",
+)
+_BOOTED = requires(ServiceState.BOOTED, ServiceState.CONFIG_OPEN)
+_OPEN = requires(ServiceState.CONFIG_OPEN)
+
+# RPC #
 # TODO Change this name
 class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMixin, QueueMixin):
     def __init__(self):
@@ -32,15 +78,20 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
         LockedMixin.__init__(self)
         QueueMixin.__init__(self)
 
+    @property
+    def state(self) -> ServiceState:
+        '''Current lifecycle state, read from the backend so it can't drift out of sync.'''
+        if self._runconf is None:
+            return ServiceState.NOT_BOOTED
+        if self._runconf.configuration is None:
+            return ServiceState.BOOTED
+        return ServiceState.CONFIG_OPEN
+
     # Main Hooks
-    def boot(self, request: bootstrap_pb2.BootRequest, context) -> configuration_access_pb2.Initialisation:
+    @rpc(guard=_NOT_BOOTED)
+    def boot(self, request: bootstrap_pb2.BootRequest) -> configuration_access_pb2.Initialisation:
         '''Boots the Runconf service with the provided request.'''
         ctx = context_from_boot_request(request)
-        if self._runconf is not None:
-            raise RunconfGrpcAbort(
-                code=grpc.StatusCode.ALREADY_EXISTS,
-                details="Runconf service is already initialized."
-            )
         try:
             self._runconf = Runconf(ctx)
             init = self._initialisation()
@@ -52,28 +103,36 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
             )
 
         return init
-    
-    def initialise(self, request: configuration_access_pb2.RequestInitialisation, context) -> configuration_access_pb2.Initialisation:
+
+    @rpc(guard=_BOOTED)
+    def initialise(self, request: configuration_access_pb2.RequestInitialisation) -> configuration_access_pb2.Initialisation:
         '''Initializes the Runconf service.'''
-    
-    def select_dropdown(self, request: configuration_access_pb2.DropDownSelection, context) -> configuration_access_pb2.DropDownUpdate:
+
+    @rpc(guard=_BOOTED)
+    def select_dropdown(self, request: configuration_access_pb2.DropDownSelection) -> configuration_access_pb2.DropDownUpdate:
         '''Handles dropdown selection requests.'''
-    
-    def open_configuration(self, request: configuration_access_pb2.Open, context) -> configuration_access_pb2.ConfigurationOutcome:
+
+    @rpc(guard=_BOOTED)
+    def open_configuration(self, request: configuration_access_pb2.Open) -> configuration_access_pb2.ConfigurationOutcome:
         '''Opens a configuration based on the provided request.'''
-    
-    def get_node_state(self, request: state_pb2.RequestNodeStatus, context) -> state_pb2.ResponseNodeStatus:
+
+    @rpc(guard=_OPEN)
+    def get_node_state(self, request: state_pb2.RequestNodeStatus) -> state_pb2.ResponseNodeStatus:
         '''Retrieves the state of a node based on the provided request.'''
-        
-    def set_node_state(self, request: state_pb2.RequestSetNodeValue, context) -> state_pb2.ResponseNodeStatus:
+
+    @rpc(guard=_OPEN)
+    def set_node_state(self, request: state_pb2.RequestSetNodeValue) -> state_pb2.ResponseNodeStatus:
         '''Sets the state of a node based on the provided request.'''
-        
-    def get_configuration_info(self, request: configuration_access_pb2.RequestConfigurationInfo, context) -> configuration_access_pb2.ConfigurationInfo:
+
+    @rpc(guard=_BOOTED)
+    def get_configuration_info(self, request: configuration_access_pb2.RequestConfigurationInfo) -> configuration_access_pb2.ConfigurationInfo:
         '''Retrieves the current configuration based on the provided request.'''
-        
-    def runconf_command(self, request: main_controls_pb2.RunconfCommandRequest, context) -> main_controls_pb2.RunconfCommandResponse:
+
+    @rpc()
+    def runconf_command(self, request: main_controls_pb2.RunconfCommandRequest) -> main_controls_pb2.RunconfCommandResponse:
         '''Executes a command (quit, help, create) in the Runconf service based on the provided request.'''
-        
+
+    # Streaming, so not an @rpc: needs its own async generator over a subscriber queue
     def subscribe(self, request: subscription_pb2.RequestSubscribe, context) -> subscription_pb2.StateUpdate:
         '''Handles subscription requests for updates in the Runconf service.'''
 
