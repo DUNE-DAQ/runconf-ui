@@ -3,6 +3,7 @@ Runconf gRPC service implementation. Stub can be found in https://github.com/DUN
 '''
 
 from enum import Enum, auto
+from pathlib import Path
 
 import grpc
 
@@ -23,7 +24,7 @@ from runconf_ui.runconf import Runconf
 
 from .grpc_helpers import (
     context_from_boot_request,
-    node_to_rpc,
+    full_runconf_state,
 )
 from .mixins import LockedMixin, QueueMixin
 from .rpc_deco import Guard, rpc
@@ -145,7 +146,7 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
         try:
             update = self._dropdowns()
             if response.outcome == common_pb2.OutcomeFlag.SUCCESS:
-                self.publish(self._snapshot())
+                self.publish(snapshot=self._server_state())
         except _EXPECTED_ERRORS as e:
             return configuration_access_pb2.DropDownUpdate(response=fail("Failed to list dropdown values", e))
         return configuration_access_pb2.DropDownUpdate(response=response, update=update, resets=resets)
@@ -199,7 +200,7 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
         }
         return {k: configuration_access_pb2.DropDownContent(values=list(v)) for k, v in self._choices.items()}
     
-    def _choice(self, key: str, value: str) -> list[str] | None:
+    def _choice(self, key: str, value: str) -> str | Path | None:
         if not value:
             return None
         try:
@@ -226,6 +227,6 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
             config_open=self._runconf.configuration is not None,
         )
         if state.config_open:
-            state.groups.extend(self._groups())
+            state.groups.extend(full_runconf_state(self._runconf))
         return state
 

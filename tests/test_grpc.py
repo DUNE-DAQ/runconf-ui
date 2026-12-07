@@ -15,10 +15,9 @@ import pytest
 import pytest_asyncio
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.configuration_access_pb2 import Initialisation
-from runconfschema.state_pb2 import ResponseNodeStatus
 
 from runconf_ui import RepoManagerType, RunconfContext
-from runconf_ui.exceptions import RunconfGrpcAbort, RunconfUIException
+from runconf_ui.exceptions import RunconfUIException
 from runconf_ui.grpc_service import runconf_service as svc_mod
 from runconf_ui.grpc_service.runconf_service import (
     RunconfService,

@@ -5,10 +5,10 @@ from typing import Any
 
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.configuration_access_pb2 import ConfigTreeNode
+from runconfschema.state_pb2 import GroupNodes, NodeGroup, NodeStatusInfo
 from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
-from runconfschema.state_pb2 import NodeStatusInfo, NodeGroup, GroupNodes
 
-from runconf_ui import RunconfContext, Runconf
+from runconf_ui import Runconf, RunconfContext
 from runconf_ui.repo_manager import RepoManagerType
 from runconf_ui.state_tree import NodeStatus, State
 from runconf_ui.utils.rendering import DrawItem
@@ -94,7 +94,7 @@ def context_from_boot_request(request: BootRequest) -> RunconfContext:
         output_directory=Path(request.output_directory or "shifter-configs"),
     )
     
-def full_runconf_state(self, runconf: Runconf):
+def full_runconf_state(runconf: Runconf):
     """Full node state: toggle groups, then adjustable groups."""
     excludable, adjustable = runconf.get_groups()
     kinds = (
