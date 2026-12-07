@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, sentinel
 
 import grpc
 import pytest
+import pytest_asyncio
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.configuration_access_pb2 import Initialisation
 
@@ -126,6 +127,10 @@ def grpc_context():
 
 async def boot(service, grpc_context, request=sentinel.boot_request):
     return await service.boot(request, grpc_context)
+
+
+async def initialise(service, grpc_context, request=sentinel.init_request):
+    return await service.initialise(request, grpc_context)
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +431,45 @@ class TestBootUnexpectedFailures:
 
 
 # ---------------------------------------------------------------------------
+# initialise
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestInitialise:
+    @pytest_asyncio.fixture
+    async def booted_service(self, service, deps):
+        await boot(service, FakeContext())
+        return service
+
+    async def test_matches_what_boot_returned(self, service, deps):
+        booted = await boot(service, FakeContext())
+
+        assert await initialise(service, FakeContext()) == booted
+
+    async def test_rereads_backend_without_rebooting(self, booted_service, deps):
+        deps.backend.get_sessions.return_value = ["session-c"]
+
+        init = await initialise(booted_service, FakeContext())
+
+        assert list(init.dropdowns["session"].values) == ["session-c"]
+        assert booted_service._choices["session"] == {"session-c": "session-c"}
+        deps.runconf_cls.assert_called_once()
+
+    async def test_expected_error_aborts_internal_and_stays_booted(
+        self, booted_service, deps, grpc_context
+    ):
+        deps.backend.get_sessions.side_effect = OSError("disk gone")
+
+        with pytest.raises(Aborted) as exc:
+            await initialise(booted_service, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.INTERNAL
+        assert exc.value.details == "Cannot read server state: disk gone"
+        assert booted_service._runconf is deps.backend
+
+
+# ---------------------------------------------------------------------------
 # Lifecycle state and @rpc guards
 # ---------------------------------------------------------------------------
 
@@ -438,7 +482,7 @@ NEEDS_BOOT = [
 ]
 NEEDS_OPEN = ["get_node_state", "set_node_state"]
 # Still empty stubs: safe to call with a bare mock backend
-BOOT_LEVEL_STUBS = NEEDS_BOOT
+BOOT_LEVEL_STUBS = [n for n in NEEDS_BOOT if n != "initialise"]
 
 
 def set_state(service, state: ServiceState) -> None:
@@ -541,6 +585,11 @@ class TestBootIntegration:
 
     def test_real_boot_leaves_service_booted_without_config(self, booted):
         assert booted.service.state is ServiceState.BOOTED
+
+    def test_initialise_matches_boot(self, booted):
+        init = asyncio.run(booted.service.initialise(sentinel.request, FakeContext()))
+
+        assert init == booted.init
 
     def test_local_repo_version_is_conf_directory(self, booted, tmp_config_path):
         conf_dir = str(tmp_config_path.parent)
