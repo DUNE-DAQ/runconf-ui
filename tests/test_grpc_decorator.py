@@ -476,8 +476,14 @@ async def wire(request):
     svc._executor.shutdown(wait=True)
 
 
+def as_dict(metadata) -> dict:
+    # Built from the (key, value) pairs: older grpc.aio.Metadata is a Mapping whose
+    # iteration yields pairs, so dict(metadata) would look the pairs up as keys.
+    return {key: value for key, value in metadata}
+
+
 def revision_of(metadata, key: str = DEFAULT_KEY) -> str:
-    return dict(metadata)[key]
+    return as_dict(metadata)[key]
 
 
 class TestOverTheWire:
@@ -510,4 +516,4 @@ class TestOverTheWire:
 
         metadata = await call.trailing_metadata()
         assert revision_of(metadata, "x-custom-revision") == "1"
-        assert DEFAULT_KEY not in dict(metadata)
+        assert DEFAULT_KEY not in as_dict(metadata)
