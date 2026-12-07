@@ -22,11 +22,12 @@ from runconf_ui.runconf import Runconf
 from .grpc_helpers import (
     context_from_boot_request,
 )
+from .mixins import LockedMixin, QueueMixin
 
 _EXPECTED_ERRORS = (RunconfUIException, KeyError, ValueError, OSError)
 
 # TODO Change this name
-class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer):
+class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMixin, QueueMixin):
     def __init__(self):
         '''Constructor for the RunconfService class. Initializes the service.'''
         self._runconf: Runconf|None = None  # Placeholder for the RunconfBackend
