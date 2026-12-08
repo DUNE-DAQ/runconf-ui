@@ -14,7 +14,9 @@ import grpc
 import pytest
 import pytest_asyncio
 from runconfschema.bootstrap_pb2 import BootRequest
-from runconfschema.configuration_access_pb2 import Initialisation
+from runconfschema.common_pb2 import OutcomeFlag
+from runconfschema.configuration_access_pb2 import DropDownSelection, Initialisation
+from runconfschema.state_pb2 import GroupNodes
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
@@ -131,6 +133,11 @@ async def boot(service, grpc_context, request=sentinel.boot_request):
 
 async def initialise(service, grpc_context, request=sentinel.init_request):
     return await service.initialise(request, grpc_context)
+
+
+async def select(service, key, value, grpc_context=None):
+    request = DropDownSelection(key=key, value=value)
+    return await service.select_dropdown(request, grpc_context or FakeContext())
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +477,115 @@ class TestInitialise:
 
 
 # ---------------------------------------------------------------------------
+# select_dropdown
+# ---------------------------------------------------------------------------
+
+SUCCESS, FAIL = OutcomeFlag.SUCCESS, OutcomeFlag.FAIL
+
+
+@pytest.mark.asyncio
+class TestSelectDropdown:
+    @pytest_asyncio.fixture
+    async def booted_service(self, service, deps):
+        deps.backend.configuration = None
+        deps.backend.get_current_session.return_value = None
+        await boot(service, FakeContext())
+        return service
+
+    async def test_version_sets_version_and_resets_session(self, booted_service, deps):
+        reply = await select(booted_service, "Version", "v5.1.0")
+
+        assert reply.response.outcome == SUCCESS
+        deps.backend.set_daq_version.assert_called_once_with("v5.1.0")
+        deps.backend.set_daq_session.assert_called_once_with(None)
+        assert list(reply.resets) == ["session"]
+
+    async def test_session_passes_the_original_object(self, service, deps):
+        session = Path("/confs/local-1x1-config.data.xml")
+        deps.backend.get_sessions.return_value = [session]
+        deps.backend.configuration = None
+        await boot(service, FakeContext())
+
+        reply = await select(service, "session", str(session))
+
+        assert reply.response.outcome == SUCCESS
+        deps.backend.set_daq_session.assert_called_once_with(session)
+        deps.backend.set_daq_version.assert_not_called()
+        assert list(reply.resets) == []
+
+    async def test_update_lists_dropdowns_after_the_change(self, booted_service, deps):
+        deps.backend.get_sessions.return_value = ["session-z"]
+
+        reply = await select(booted_service, "version", "v5.1.0")
+
+        assert list(reply.update["session"].values) == ["session-z"]
+        assert booted_service._choices["session"] == {"session-z": "session-z"}
+
+    async def test_success_publishes_a_snapshot(self, booted_service, deps):
+        q: asyncio.Queue = asyncio.Queue()
+        booted_service._subscribers.add(q)
+        deps.backend.get_current_version.return_value = "v5.1.0"
+        ctx = FakeContext()
+
+        await select(booted_service, "version", "v5.1.0", ctx)
+
+        update = q.get_nowait()
+        assert dict(update.snapshot.selection) == {"version": "v5.1.0"}
+        assert not update.snapshot.config_open
+        assert ctx.trailing_metadata == ((booted_service.revision_key, "1"),)
+
+    async def test_snapshot_carries_groups_when_config_open(
+        self, booted_service, deps, monkeypatch
+    ):
+        deps.backend.configuration = MagicMock(name="Configuration")
+        monkeypatch.setattr(
+            svc_mod, "full_runconf_state", lambda rc: [GroupNodes(group_id="Detector")]
+        )
+        q: asyncio.Queue = asyncio.Queue()
+        booted_service._subscribers.add(q)
+
+        await select(booted_service, "version", "v5.1.0")
+
+        snapshot = q.get_nowait().snapshot
+        assert snapshot.config_open
+        assert [g.group_id for g in snapshot.groups] == ["Detector"]
+
+    @pytest.mark.parametrize(
+        ("key", "value", "error"),
+        [
+            ("session", "nope", "nope is not an available session"),
+            ("colour", "red", "Unknown dropdown 'colour'"),
+        ],
+        ids=["unknown-value", "unknown-key"],
+    )
+    async def test_bad_selection_fails_without_changing_anything(
+        self, booted_service, deps, key, value, error
+    ):
+        q: asyncio.Queue = asyncio.Queue()
+        booted_service._subscribers.add(q)
+        ctx = FakeContext()
+
+        reply = await select(booted_service, key, value, ctx)
+
+        assert reply.response.outcome == FAIL
+        assert error in reply.response.error.message
+        deps.backend.set_daq_version.assert_not_called()
+        deps.backend.set_daq_session.assert_not_called()
+        assert q.empty()
+        assert ctx.trailing_metadata == ((booted_service.revision_key, "0"),)
+        assert set(reply.update) == {"version", "session"}  # still sent
+
+    async def test_failure_listing_dropdowns(self, booted_service, deps):
+        deps.backend.get_sessions.side_effect = OSError("disk gone")
+
+        reply = await select(booted_service, "version", "v5.1.0")
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.message == "Failed to list dropdown values"
+        assert reply.response.error.message == "disk gone"
+
+
+# ---------------------------------------------------------------------------
 # Lifecycle state and @rpc guards
 # ---------------------------------------------------------------------------
 
@@ -482,7 +598,8 @@ NEEDS_BOOT = [
 ]
 NEEDS_OPEN = ["get_node_state", "set_node_state"]
 # Still empty stubs: safe to call with a bare mock backend
-BOOT_LEVEL_STUBS = [n for n in NEEDS_BOOT if n != "initialise"]
+IMPLEMENTED = {"initialise", "select_dropdown"}
+BOOT_LEVEL_STUBS = [n for n in NEEDS_BOOT if n not in IMPLEMENTED]
 
 
 def set_state(service, state: ServiceState) -> None:
@@ -585,6 +702,17 @@ class TestBootIntegration:
 
     def test_real_boot_leaves_service_booted_without_config(self, booted):
         assert booted.service.state is ServiceState.BOOTED
+
+    def test_select_session_on_real_backend(self, booted, tmp_config_path):
+        service = booted.service
+
+        reply = asyncio.run(select(service, "session", str(tmp_config_path)))
+        assert reply.response.outcome == OutcomeFlag.SUCCESS
+        assert service._runconf.get_current_session() == tmp_config_path
+
+        # An empty value clears the selection again
+        asyncio.run(select(service, "session", ""))
+        assert service._runconf.get_current_session() is None
 
     def test_initialise_matches_boot(self, booted):
         init = asyncio.run(booted.service.initialise(sentinel.request, FakeContext()))

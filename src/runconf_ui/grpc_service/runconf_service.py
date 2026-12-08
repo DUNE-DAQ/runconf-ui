@@ -3,12 +3,14 @@ Runconf gRPC service implementation. Stub can be found in https://github.com/DUN
 '''
 
 from enum import Enum, auto
+from pathlib import Path
 
 import grpc
 
 # Schema imports
 from runconfschema import (
     bootstrap_pb2,
+    common_pb2,
     configuration_access_pb2,
     main_controls_pb2,
     runconf_services_pb2_grpc,
@@ -17,15 +19,18 @@ from runconfschema import (
 )
 
 from runconf_ui.exceptions import RunconfGrpcAbort, RunconfUIException
+from runconf_ui.grpc_service.status_response import fail, ok
 from runconf_ui.runconf import Runconf
 
 from .grpc_helpers import (
     context_from_boot_request,
+    full_runconf_state,
 )
 from .mixins import LockedMixin, QueueMixin
 from .rpc_deco import Guard, rpc
 
 _EXPECTED_ERRORS = (RunconfUIException, KeyError, ValueError, OSError)
+PathKey = tuple[str, ...]
 
 
 # ---- FSM ---- #
@@ -118,6 +123,35 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
     @rpc(guard=_BOOTED)
     def select_dropdown(self, request: configuration_access_pb2.DropDownSelection) -> configuration_access_pb2.DropDownUpdate:
         '''Handles dropdown selection requests.'''
+        
+        # Only doing assert here as no actual path can cause this to be None
+        assert self._runconf is not None, "Runconf service is not initialized."
+        
+        key = request.key.lower()
+        resets: list[str] = []
+        try:
+            if key == "version":
+                self._runconf.set_daq_version(self._choice(key, request.value))
+                # The old session belongs to the old version; every frontend resets it
+                self._runconf.set_daq_session(None)
+                resets = ["session"]
+            elif key == "session":
+                self._runconf.set_daq_session(self._choice(key, request.value))
+            else:
+                raise KeyError(f"Unknown dropdown {request.key!r}")
+            response = ok(f"Set {key} to {request.value}")
+        except _EXPECTED_ERRORS as e:
+            response = fail(f"Failed to set {key}", e)
+
+        try:
+            update = self._dropdowns()
+            if response.outcome == common_pb2.OutcomeFlag.SUCCESS:
+                self.publish(snapshot=self._server_state())
+        except _EXPECTED_ERRORS as e:
+            return configuration_access_pb2.DropDownUpdate(response=fail("Failed to list dropdown values", e))
+        return configuration_access_pb2.DropDownUpdate(response=response, update=update, resets=resets)
+
+
 
     @rpc(guard=_BOOTED)
     def open_configuration(self, request: configuration_access_pb2.Open) -> configuration_access_pb2.ConfigurationOutcome:
@@ -165,3 +199,34 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
             "session": {str(s): s for s in self._runconf.get_sessions()},
         }
         return {k: configuration_access_pb2.DropDownContent(values=list(v)) for k, v in self._choices.items()}
+    
+    def _choice(self, key: str, value: str) -> str | Path | None:
+        if not value:
+            return None
+        try:
+            return self._choices[key][value]
+        except KeyError:
+            raise ValueError(f"{value} is not an available {key} in dropdown {list(self._choices[key].keys())}")
+
+    def _server_state(self) -> subscription_pb2.ServerState:
+        """Everything a frontend needs to draw the shared state from scratch."""
+        
+        # Only doing assert here as no actual path can cause this to be None
+        assert self._runconf is not None, "Runconf service is not initialized."
+
+        selection = {}
+        for key, value in (
+            ("version", self._runconf.get_current_version()),
+            ("session", self._runconf.get_current_session()),
+        ):
+            if value is not None:
+                selection[key] = str(value)
+        state = subscription_pb2.ServerState(
+            initialisation=self._initialisation(),
+            selection=selection,
+            config_open=self._runconf.configuration is not None,
+        )
+        if state.config_open:
+            state.groups.extend(full_runconf_state(self._runconf))
+        return state
+
