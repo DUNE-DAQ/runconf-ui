@@ -123,6 +123,25 @@ class TestRunInThread:
 
         assert name.startswith("my-prefix")
 
+    async def test_cancelled_caller_waits_for_the_backend(self, locked):
+        started, release, finished = threading.Event(), threading.Event(), []
+
+        def work():
+            started.set()
+            release.wait(5)
+            finished.append(True)
+
+        call = asyncio.create_task(locked.run_in_thread(work))
+        await asyncio.to_thread(started.wait, 2)
+        call.cancel()
+        await asyncio.sleep(0.05)
+        assert not call.done()  # still waiting for the thread
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert finished == [True]
+
     async def test_exception_propagates_with_original_type(self, locked):
         def boom():
             raise KeyError("missing")
