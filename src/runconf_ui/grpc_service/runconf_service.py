@@ -26,11 +26,9 @@ from .grpc_helpers import (
     context_from_boot_request,
     full_runconf_state,
     node_to_rpc,
-    runconf_node_states
+    runconf_node_states,
 )
-
 from .grpc_utils import diff_node_statuses, split_node_path
-
 from .mixins import LockedMixin, QueueMixin
 from .rpc_deco import Guard, rpc
 

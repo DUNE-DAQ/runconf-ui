@@ -1,5 +1,6 @@
 from runconfschema.state_pb2 import NodeStatusInfo
 
+
 # Small helper
 def split_node_path(path) -> tuple[str, str]:
     """[group_id, parent, label] -> ("group_id", "parent__label") as the backend expects."""
