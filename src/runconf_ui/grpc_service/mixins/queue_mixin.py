@@ -1,6 +1,7 @@
-'''
-Mixing gRPC service for object with publishable state and subscription streams
-'''
+"""
+Mixin for gRPC services with publishable state and subscription streams.
+"""
+
 import asyncio
 
 from runconfschema.subscription_pb2 import StateUpdate
@@ -8,7 +9,7 @@ from runconfschema.subscription_pb2 import StateUpdate
 
 class QueueMixin:
     """Mixin for gRPC services that manage a queue of publishable state and subscription streams."""
-    
+
     def __init__(self, revision_key: str = "runconf-revision"):
         self._subscribers: set[asyncio.Queue[StateUpdate | None]] = set()
         self._revision = 0
@@ -21,7 +22,7 @@ class QueueMixin:
         Safe from the backend thread: the caller holds the service lock."""
         self._revision += 1
         self._pending.append(StateUpdate(revision=self._revision, **update))
-        
+
     def flush(self) -> None:
         """Hand the current call's updates to the subscribers (on the event loop)."""
         pending, self._pending = self._pending, []

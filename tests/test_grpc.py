@@ -30,10 +30,10 @@ from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
-from runconf_ui.grpc_service import runconf_service as svc_mod
+from runconf_ui.grpc_service import service_base
+from runconf_ui.grpc_service.handlers import boot as boot_handlers
 from runconf_ui.grpc_service.runconf_service import (
     RunconfService,
-    ServiceState,
 )
 from runconf_ui.state_tree import NodeStatus, State
 
@@ -105,7 +105,7 @@ def backend():
 def runconf_cls(monkeypatch, backend):
     """Replace Runconf; keep the real context helper."""
     cls = MagicMock(name="Runconf", return_value=backend)
-    monkeypatch.setattr(svc_mod, "Runconf", cls)
+    monkeypatch.setattr(boot_handlers, "Runconf", cls)
     return cls
 
 
@@ -114,7 +114,7 @@ def deps(monkeypatch, runconf_cls, backend):
     """Additionally replace the BootRequest -> context helper."""
     ctx = make_context()
     ctx_factory = MagicMock(name="context_from_boot_request", return_value=ctx)
-    monkeypatch.setattr(svc_mod, "context_from_boot_request", ctx_factory)
+    monkeypatch.setattr(boot_handlers, "context_from_boot_request", ctx_factory)
     return SimpleNamespace(
         runconf_cls=runconf_cls, ctx_factory=ctx_factory, backend=backend, ctx=ctx
     )
@@ -194,12 +194,10 @@ class TestBootSuccess:
         assert list(init.dropdowns["session"].values) == ["session-a", "session-b"]
 
     @pytest.mark.asyncio
-    async def test_moves_service_to_booted(self, service, grpc_context, deps):
-        deps.backend.configuration = None
-
+    async def test_keeps_the_backend(self, service, grpc_context, deps):
         await boot(service, grpc_context)
 
-        assert service.state is ServiceState.BOOTED
+        assert service._runconf is deps.backend
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +531,9 @@ class TestOpenConfiguration:
 
         deps.backend.open_selected_session.side_effect = open_selected_session
         monkeypatch.setattr(
-            svc_mod, "full_runconf_state", lambda rc: [GroupNodes(group_id="Detector")]
+            service_base,
+            "full_runconf_state",
+            lambda rc: [GroupNodes(group_id="Detector")],
         )
         await boot(service, FakeContext())
         return service
@@ -543,7 +543,7 @@ class TestOpenConfiguration:
 
         assert reply.response.outcome == SUCCESS
         assert [g.group_id for g in reply.groups] == ["Detector"]
-        assert booted_service.state is ServiceState.CONFIG_OPEN
+        assert booted_service._runconf.configuration is not None
 
     async def test_publishes_open_snapshot(self, booted_service):
         q: asyncio.Queue = asyncio.Queue()
@@ -569,7 +569,7 @@ class TestOpenConfiguration:
         assert reply.response.outcome == FAIL
         assert reply.response.error.message == "No session selected!"
         assert q.empty()
-        assert booted_service.state is ServiceState.BOOTED
+        assert booted_service._runconf.configuration is None
 
 
 # ---------------------------------------------------------------------------
@@ -762,10 +762,10 @@ class TestNodeState:
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle state and @rpc guards
+# Refusals before boot / without an open configuration
 # ---------------------------------------------------------------------------
 
-# Guards as in the pre-mixin backend; each RPC's own tests cover the allowed side.
+# As in the pre-mixin backend; each RPC's own tests cover the allowed side.
 NEEDS_BOOT = [
     "initialise",
     "select_dropdown",
@@ -773,29 +773,6 @@ NEEDS_BOOT = [
     "get_configuration_info",  # reports config_open itself, so no open config needed
 ]
 NEEDS_OPEN = ["get_node_state", "set_node_state"]
-
-
-def set_state(service, state: ServiceState) -> None:
-    if state is ServiceState.NOT_BOOTED:
-        service._runconf = None
-        return
-    service._runconf = MagicMock(name="Runconf()")
-    service._runconf.configuration = (
-        None if state is ServiceState.BOOTED else MagicMock(name="Configuration")
-    )
-
-
-class TestServiceState:
-    def test_new_service_is_not_booted(self, service):
-        assert service.state is ServiceState.NOT_BOOTED
-
-    def test_backend_without_configuration_is_booted(self, service):
-        set_state(service, ServiceState.BOOTED)
-        assert service.state is ServiceState.BOOTED
-
-    def test_backend_with_configuration_is_open(self, service):
-        set_state(service, ServiceState.CONFIG_OPEN)
-        assert service.state is ServiceState.CONFIG_OPEN
 
 
 class TestRpcHandlers:
@@ -813,7 +790,7 @@ class TestRpcHandlers:
     async def test_refused_without_open_configuration(
         self, service, grpc_context, name
     ):
-        set_state(service, ServiceState.BOOTED)
+        service._runconf = MagicMock(name="Runconf()", configuration=None)
 
         with pytest.raises(Aborted) as exc:
             await getattr(service, name)(sentinel.request, grpc_context)
@@ -822,6 +799,20 @@ class TestRpcHandlers:
         assert exc.value.details == (
             "No configuration open; call open_configuration first"
         )
+
+
+# ---------------------------------------------------------------------------
+# Handler groups combined into the service
+# ---------------------------------------------------------------------------
+
+UNARY_RPCS = ["boot", *NEEDS_BOOT, *NEEDS_OPEN, "runconf_command"]
+
+
+@pytest.mark.parametrize("name", UNARY_RPCS)
+def test_rpc_comes_from_a_handler_group_not_the_servicer_stub(name):
+    from runconfschema.runconf_services_pb2_grpc import RunconfServiceServicer
+
+    assert getattr(RunconfService, name) is not getattr(RunconfServiceServicer, name)
 
 
 # ---------------------------------------------------------------------------
@@ -866,7 +857,7 @@ class TestBootIntegration:
         assert dict(booted.init.structure) == {"version": ""}  # no default locally
 
     def test_real_boot_leaves_service_booted_without_config(self, booted):
-        assert booted.service.state is ServiceState.BOOTED
+        assert booted.service._runconf.configuration is None
 
     def test_select_session_on_real_backend(self, booted, tmp_config_path):
         service = booted.service
@@ -906,7 +897,7 @@ class TestBootIntegration:
             shutdown_executor(service)
 
         assert reply.response.outcome == OutcomeFlag.SUCCESS, reply.response
-        assert service.state is ServiceState.CONFIG_OPEN
+        assert service._runconf.configuration is not None
         assert reply.groups
 
     @pytest.mark.asyncio
