@@ -156,6 +156,18 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
     @rpc(guard=_BOOTED)
     def open_configuration(self, request: configuration_access_pb2.Open) -> configuration_access_pb2.ConfigurationOutcome:
         '''Opens a configuration based on the provided request.'''
+        # Only doing assert here as no actual path can cause this to be None
+        assert self._runconf is not None, "Runconf service is not initialized."
+
+        try:
+            self._runconf.open_selected_session()
+            state = self._server_state()
+        except _EXPECTED_ERRORS as e:
+            return configuration_access_pb2.ConfigurationOutcome(
+                response=fail("Failed to open configuration", e)
+            )
+        self.publish(snapshot=state)
+        return configuration_access_pb2.ConfigurationOutcome(response=ok("Opened configuration"), groups=state.groups)
 
     @rpc(guard=_OPEN)
     def get_node_state(self, request: state_pb2.RequestNodeStatus) -> state_pb2.ResponseNodeStatus:
