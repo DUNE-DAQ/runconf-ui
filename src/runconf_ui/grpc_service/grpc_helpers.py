@@ -13,6 +13,8 @@ from runconf_ui.repo_manager import RepoManagerType
 from runconf_ui.state_tree import NodeStatus, State
 from runconf_ui.utils.rendering import DrawItem
 
+PathKey = tuple[str, ...]
+
 _STATE_TO_RPC = {
     State.INCLUDED: NodeStatusRpc.INCLUDED,
     State.EXCLUDED: NodeStatusRpc.EXCLUDED,
@@ -124,4 +126,22 @@ def full_runconf_state(runconf: Runconf):
             if group.view_panel:
                 msg.view_panel = group.view_panel
             out.append(msg)
+    return out
+
+def runconf_node_states(runconf: Runconf) -> dict[PathKey, NodeStatusInfo]:
+    """Flat view of every toggle/adjustable node, keyed by full path."""
+
+    # Only doing assert here as no actual path can cause this to be None
+    assert runconf is not None, "Runconf service is not initialized."
+    
+    out: dict[PathKey, NodeStatusInfo] = {}
+    groups = (
+        (NodeGroup.TOGGLES, runconf.get_excludable_values()),
+        (NodeGroup.ADJUSTABLE, runconf.get_adjustable_values()),
+    )
+    for node_group, by_group in groups:
+        for group_id, nodes in by_group.items():
+            for status in nodes.values():
+                info = node_to_rpc(group_id, status, node_group)
+                out[(str(node_group), *info.node_path)] = info
     return out

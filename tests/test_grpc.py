@@ -20,7 +20,13 @@ from runconfschema.configuration_access_pb2 import (
     Initialisation,
     Open,
 )
-from runconfschema.state_pb2 import GroupNodes
+from runconfschema.state_pb2 import (
+    GroupNodes,
+    NodeGroup,
+    RequestNodeStatus,
+    RequestSetNodeValue,
+)
+from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
@@ -29,6 +35,7 @@ from runconf_ui.grpc_service.runconf_service import (
     RunconfService,
     ServiceState,
 )
+from runconf_ui.state_tree import NodeStatus, State
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -141,6 +148,18 @@ async def initialise(service, grpc_context, request=sentinel.init_request):
 
 async def open_config(service, grpc_context=None):
     return await service.open_configuration(Open(), grpc_context or FakeContext())
+
+
+async def get_node(service, path, node_group=NodeGroup.TOGGLES, grpc_context=None):
+    request = RequestNodeStatus(path=path, node_group=node_group)
+    return await service.get_node_state(request, grpc_context or FakeContext())
+
+
+async def set_node(
+    service, path, node_group=NodeGroup.TOGGLES, grpc_context=None, **value
+):
+    request = RequestSetNodeValue(path=path, node_group=node_group, **value)
+    return await service.set_node_state(request, grpc_context or FakeContext())
 
 
 async def select(service, key, value, grpc_context=None):
@@ -554,6 +573,195 @@ class TestOpenConfiguration:
 
 
 # ---------------------------------------------------------------------------
+# get_node_state / set_node_state
+# ---------------------------------------------------------------------------
+
+
+class FakeNode:
+    def __init__(self, label, value):
+        self.label, self.value, self.tooltip = label, value, f"{label} tip"
+
+    def get(self):
+        return self.value
+
+
+class NodeStore:
+    """In-memory nodes: toggle Detector/crt with a child plane1, adjustable Rates/rate."""
+
+    def __init__(self):
+        self.crt = FakeNode("crt", True)
+        self.plane1 = FakeNode("plane1", True)
+        self.rate = FakeNode("rate", 10)
+        self.trigger = FakeNode("trigger", None)
+
+    def excludable(self):
+        child = State.INCLUDED if self.crt.value else State.PARENT_EXCLUDED
+        if self.crt.value and not self.plane1.value:
+            child = State.EXCLUDED
+        return {
+            "Detector": {
+                "crt": NodeStatus(self.crt, self._state(self.crt), None),
+                "crt__plane1": NodeStatus(self.plane1, child, self.crt),
+            }
+        }
+
+    def adjustable(self):
+        return {
+            "Rates": {
+                "trigger__rate": NodeStatus(self.rate, State.INCLUDED, self.trigger)
+            }
+        }
+
+    def toggle(self, group_id, node_id):
+        node = {"crt": self.crt, "crt__plane1": self.plane1}[node_id]
+        node.value = not node.value
+
+    def set_value(self, group_id, node_id, value):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"rate must be an int, got {value!r}")
+        self.rate.value = value
+
+    @staticmethod
+    def _state(node):
+        return State.INCLUDED if node.value else State.EXCLUDED
+
+
+@pytest.mark.asyncio
+class TestNodeState:
+    @pytest_asyncio.fixture
+    async def store(self, service, deps):
+        store = NodeStore()
+        deps.backend.get_excludable_values.side_effect = store.excludable
+        deps.backend.get_adjustable_values.side_effect = store.adjustable
+        deps.backend.toggle.side_effect = store.toggle
+        deps.backend.set_value.side_effect = store.set_value
+        await boot(service, FakeContext())
+        deps.backend.configuration = MagicMock(name="Configuration")  # config open
+        return store
+
+    @pytest.fixture
+    def subscriber(self, service):
+        q: asyncio.Queue = asyncio.Queue()
+        service._subscribers.add(q)
+        return q
+
+    # ---- get_node_state ----
+
+    async def test_get_toggle(self, service, store):
+        reply = await get_node(service, ["Detector", "crt", "plane1"])
+
+        assert reply.response.outcome == SUCCESS
+        (node,) = reply.nodes
+        assert list(node.node_path) == ["Detector", "crt", "plane1"]
+        assert node.node_state == NodeStatusRpc.INCLUDED
+
+    async def test_get_adjustable_uses_adjustable_values(self, service, store):
+        reply = await get_node(
+            service, ["Rates", "trigger", "rate"], NodeGroup.ADJUSTABLE
+        )
+
+        (node,) = reply.nodes
+        assert node.int_value == 10
+        assert node.node_group == NodeGroup.ADJUSTABLE
+
+    @pytest.mark.parametrize(
+        "path", [["Detector", "nope"], ["Detector"]], ids=["unknown-node", "too-short"]
+    )
+    async def test_get_missing_node_fails(self, service, store, path):
+        reply = await get_node(service, path)
+
+        assert reply.response.outcome == FAIL
+        assert list(reply.nodes) == []
+
+    # ---- set_node_state ----
+
+    async def test_exclude_toggle_returns_every_changed_node(
+        self, service, store, subscriber
+    ):
+        ctx = FakeContext()
+
+        reply = await set_node(
+            service,
+            ["Detector", "crt"],
+            grpc_context=ctx,
+            node_status_value=NodeStatusRpc.EXCLUDED,
+        )
+
+        assert reply.response.outcome == SUCCESS
+        states = {tuple(n.node_path): n.node_state for n in reply.nodes}
+        assert states == {
+            ("Detector", "crt"): NodeStatusRpc.EXCLUDED,
+            ("Detector", "crt", "plane1"): NodeStatusRpc.PARENT_EXCLUDED,
+        }
+        assert subscriber.get_nowait().nodes == reply
+        assert ctx.trailing_metadata == ((service.revision_key, "1"),)
+
+    async def test_setting_current_state_changes_nothing(
+        self, service, store, deps, subscriber
+    ):
+        reply = await set_node(
+            service, ["Detector", "crt"], node_status_value=NodeStatusRpc.INCLUDED
+        )
+
+        assert reply.response.outcome == SUCCESS
+        assert list(reply.nodes) == []
+        deps.backend.toggle.assert_not_called()
+        assert subscriber.empty()
+
+    async def test_set_adjustable_value(self, service, store, deps):
+        reply = await set_node(
+            service, ["Rates", "trigger", "rate"], NodeGroup.ADJUSTABLE, int_value=25
+        )
+
+        assert reply.response.outcome == SUCCESS
+        deps.backend.set_value.assert_called_once_with("Rates", "trigger__rate", 25)
+        (node,) = reply.nodes
+        assert node.int_value == 25
+
+    @pytest.mark.parametrize(
+        ("path", "node_group", "value", "error"),
+        [
+            (["Detector", "crt"], NodeGroup.TOGGLES, {}, "node_value not set"),
+            (
+                ["Detector", "crt"],
+                NodeGroup.TOGGLES,
+                {"node_status_value": NodeStatusRpc.PARENT_EXCLUDED},
+                "PARENT_EXCLUDED is derived",
+            ),
+            (["Detector"], NodeGroup.TOGGLES, {"bool_value": False}, "Path must be"),
+            (
+                ["Detector", "nope"],
+                NodeGroup.TOGGLES,
+                {"node_status_value": NodeStatusRpc.EXCLUDED},
+                "nope",
+            ),
+            (
+                ["Rates", "trigger", "rate"],
+                NodeGroup.ADJUSTABLE,
+                {"string_value": "fast"},
+                "rate must be an int",
+            ),
+        ],
+        ids=[
+            "no-value",
+            "parent-excluded",
+            "too-short",
+            "unknown-node",
+            "backend-rejects",
+        ],
+    )
+    async def test_bad_set_fails_without_publishing(
+        self, service, store, subscriber, path, node_group, value, error
+    ):
+        reply = await set_node(service, path, node_group, **value)
+
+        assert reply.response.outcome == FAIL
+        assert error in reply.response.error.message
+        assert list(reply.nodes) == []
+        assert subscriber.empty()
+
+
+# ---------------------------------------------------------------------------
 # Lifecycle state and @rpc guards
 # ---------------------------------------------------------------------------
 
@@ -700,6 +908,43 @@ class TestBootIntegration:
         assert reply.response.outcome == OutcomeFlag.SUCCESS, reply.response
         assert service.state is ServiceState.CONFIG_OPEN
         assert reply.groups
+
+    @pytest.mark.asyncio
+    async def test_toggle_round_trip_on_real_backend(
+        self, dummy_context, tmp_config_path
+    ):
+        service = RunconfService()
+        request = BootRequest(
+            apparatus=dummy_context.apparatus,
+            manager_type=str(dummy_context.repo_type),
+            conf_directory=str(dummy_context.conf_directory),
+            output_directory=str(dummy_context.output_directory),
+        )
+        try:
+            await service.boot(request, FakeContext())
+            await select(service, "session", str(tmp_config_path))
+            opened = await open_config(service)
+            toggles = [
+                n
+                for g in opened.groups
+                if g.node_group == NodeGroup.TOGGLES
+                for n in g.nodes
+                if n.node_state == NodeStatusRpc.INCLUDED
+            ]
+            path = list(toggles[0].node_path)
+
+            off = await set_node(
+                service, path, node_status_value=NodeStatusRpc.EXCLUDED
+            )
+            read = await get_node(service, path)
+            on = await set_node(service, path, node_status_value=NodeStatusRpc.INCLUDED)
+        finally:
+            shutdown_executor(service)
+
+        assert off.response.outcome == OutcomeFlag.SUCCESS, off.response
+        assert path in [list(n.node_path) for n in off.nodes]
+        assert read.nodes[0].node_state == NodeStatusRpc.EXCLUDED
+        assert on.response.outcome == OutcomeFlag.SUCCESS, on.response
 
     @pytest.mark.asyncio
     async def test_empty_conf_directory_aborts_internal(self, tmp_path, save_path):
