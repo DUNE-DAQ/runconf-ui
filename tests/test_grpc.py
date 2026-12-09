@@ -14,6 +14,7 @@ import grpc
 import pytest
 import pytest_asyncio
 from google.protobuf.wrappers_pb2 import StringValue
+from grpc import aio
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.common_pb2 import OutcomeFlag
 from runconfschema.configuration_access_pb2 import (
@@ -24,6 +25,7 @@ from runconfschema.configuration_access_pb2 import (
     RequestConfigurationInfo,
 )
 from runconfschema.main_controls_pb2 import RunconfCommand, RunconfCommandRequest
+from runconfschema.runconf_services_pb2_grpc import RunconfServiceStub
 from runconfschema.state_pb2 import (
     GroupNodes,
     NodeGroup,
@@ -36,6 +38,7 @@ from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
+from runconf_ui.grpc_service import server as grpc_server
 from runconf_ui.grpc_service import service_base
 from runconf_ui.grpc_service.handlers import boot as boot_handlers
 from runconf_ui.grpc_service.handlers import nodes as node_handlers
@@ -136,7 +139,7 @@ def shutdown_executor(service) -> None:
 
 @pytest.fixture
 def service():
-    svc = RunconfService()
+    svc = RunconfService(log_to_terminal=False)
     yield svc
     shutdown_executor(svc)
 
@@ -1140,6 +1143,116 @@ def test_rpc_comes_from_a_handler_group_not_the_servicer_stub(name):
     from runconfschema.runconf_services_pb2_grpc import RunconfServiceServicer
 
     assert getattr(RunconfService, name) is not getattr(RunconfServiceServicer, name)
+
+
+# ---------------------------------------------------------------------------
+# Booting without an RPC, and running the server
+# ---------------------------------------------------------------------------
+
+LOCALHOST = "127.0.0.1:0"
+
+
+def quit_request():
+    return RunconfCommandRequest(command=RunconfCommand.QUIT)
+
+
+@pytest.mark.asyncio
+class TestStart:
+    async def test_boots_with_terminal_logging_applied(self, deps):
+        service = RunconfService(log_to_terminal=True)
+        try:
+            await service.start(deps.ctx)
+        finally:
+            service.close()
+
+        (ctx,), _ = deps.runconf_cls.call_args
+        assert ctx.log_to_terminal is True
+        assert ctx.apparatus == deps.ctx.apparatus
+        assert service._runconf is deps.backend
+
+    async def test_fills_dropdown_choices(self, service, deps):
+        await service.start(deps.ctx)
+
+        assert set(service._choices) == {"version", "session"}
+
+    async def test_boot_rpc_after_start_is_refused(self, service, deps, grpc_context):
+        await service.start(deps.ctx)
+
+        with pytest.raises(Aborted) as exc:
+            await boot(service, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.ALREADY_EXISTS
+
+    async def test_start_twice_raises(self, service, deps):
+        await service.start(deps.ctx)
+
+        with pytest.raises(RuntimeError, match="already initialized"):
+            await service.start(deps.ctx)
+
+
+@pytest.mark.asyncio
+async def test_close_releases_the_backend_thread(service):
+    await service.run_in_thread(lambda: None)  # the worker thread exists
+
+    service.close()
+
+    with pytest.raises(RuntimeError):
+        await service.run_in_thread(lambda: None)
+
+
+@pytest.mark.asyncio
+class TestServeAsync:
+    async def test_serves_rpcs_on_the_bound_port(self):
+        server, service, port = await grpc_server.serve_async(LOCALHOST)
+        try:
+            async with aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                reply = await RunconfServiceStub(channel).runconf_command(
+                    RunconfCommandRequest(command=RunconfCommand.HELP)
+                )
+        finally:
+            await server.stop(None)
+            service.close()
+
+        assert port > 0
+        assert reply.response.outcome == SUCCESS
+        assert service._runconf is None  # no context: waits for a boot RPC
+
+    async def test_boots_straight_away_with_a_context(self, deps):
+        server, service, _ = await grpc_server.serve_async(LOCALHOST, context=deps.ctx)
+        try:
+            assert service._runconf is deps.backend
+        finally:
+            await server.stop(None)
+            service.close()
+
+    async def test_run_until_quit_stops_on_quit(self):
+        ports: list[int] = []
+        task = asyncio.create_task(
+            grpc_server.run_until_quit_async(LOCALHOST, on_started=ports.append)
+        )
+        while not ports:
+            await asyncio.sleep(0.01)
+
+        async with aio.insecure_channel(f"127.0.0.1:{ports[0]}") as channel:
+            reply = await RunconfServiceStub(channel).runconf_command(quit_request())
+
+        await asyncio.wait_for(task, timeout=5)
+        assert reply.response.outcome == SUCCESS
+
+
+def test_background_server_serves_and_stops():
+    """For callers without an event loop of their own: the TUI and sync tests."""
+    server, service, port = grpc_server.serve(LOCALHOST, log_to_terminal=False)
+    try:
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+            reply = RunconfServiceStub(channel).runconf_command(quit_request())
+        assert reply.response.outcome == SUCCESS
+        assert service.quit_requested.is_set()
+    finally:
+        assert server.stop(None).wait(5)
+
+    with pytest.raises(RuntimeError):  # backend thread released
+        service._executor.submit(lambda: None)
 
 
 # ---------------------------------------------------------------------------
