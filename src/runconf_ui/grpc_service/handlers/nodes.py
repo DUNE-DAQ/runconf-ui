@@ -57,7 +57,7 @@ class NodeHandlers(RunconfServiceBase):
     async def reset_node_states(
         self, request: state_pb2.RequestReset, context: grpc.aio.ServicerContext
     ) -> state_pb2.ResponseNodeStatus:
-        """Resets the states of nodes based on the provided request."""
+        """Resets the entire backend."""
         async with rpc_scope(self, context):
             self._check_config_open()
             return await self.run_in_thread(self._reset_node_states, request)
