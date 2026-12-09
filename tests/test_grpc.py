@@ -6,13 +6,17 @@ provided by conftest.py.
 """
 
 import asyncio
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, sentinel
 
+import click
 import grpc
 import pytest
 import pytest_asyncio
+from click.testing import CliRunner
 from google.protobuf.wrappers_pb2 import StringValue
 from grpc import aio
 from runconfschema.bootstrap_pb2 import BootRequest
@@ -38,6 +42,7 @@ from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
 from runconfschema.subscription_pb2 import RequestSubscribe
 
 from runconf_ui import RepoManagerType, RunconfContext
+from runconf_ui.apps import runconf_ui_main
 from runconf_ui.exceptions import RunconfUIException
 from runconf_ui.grpc_service import server as grpc_server
 from runconf_ui.grpc_service import service_base
@@ -1255,6 +1260,114 @@ def test_background_server_serves_and_stops():
 
     with pytest.raises(RuntimeError):  # backend thread released
         service._executor.submit(lambda: None)
+
+
+# ---------------------------------------------------------------------------
+# runconf-ui-server command
+# ---------------------------------------------------------------------------
+
+LOCAL_ARGS = ["-a", "dummy", "-t", "local", "-c", "/confs", "-o", "/out"]
+
+
+@pytest.fixture
+def captured_server(monkeypatch):
+    """Replace run_until_quit, recording what server_cli asks it to serve."""
+    from runconf_ui.grpc_service import server
+
+    calls = []
+    monkeypatch.setattr(
+        server, "run_until_quit", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+    return calls
+
+
+class TestBuildContext:
+    def test_local_repo(self):
+        ctx = runconf_ui_main.build_context(
+            "dummy", "/confs", "/out", "local", None, None, None, "DEBUG"
+        )
+
+        assert ctx == RunconfContext(
+            apparatus="dummy",
+            conf_directory=Path("/confs"),
+            repo_type=RepoManagerType.LOCAL,
+            output_directory=Path("/out"),
+            log_level="DEBUG",
+        )
+
+    def test_apparatus_is_required(self):
+        with pytest.raises(click.UsageError, match="Apparatus must be specified"):
+            runconf_ui_main.build_context(None, "/c", "/o", "local", None, None, None)
+
+    def test_remote_urls_must_come_together(self):
+        with pytest.raises(click.UsageError, match="together"):
+            runconf_ui_main.build_context(
+                "np04", "/c", "/o", "remote", "f.data.xml", "https://base", None
+            )
+
+
+class TestServerCli:
+    def test_boots_from_the_options(self, captured_server):
+        result = CliRunner().invoke(
+            runconf_ui_main.server_cli, ["-g", "127.0.0.1:0", *LOCAL_ARGS]
+        )
+
+        assert result.exit_code == 0, result.output
+        ((address, context), _) = captured_server[0]
+        assert address == "127.0.0.1:0"
+        assert context.apparatus == "dummy"
+        assert context.repo_type is RepoManagerType.LOCAL
+        assert context.conf_directory == Path("/confs")
+
+    def test_wait_for_boot_needs_no_context(self, captured_server):
+        result = CliRunner().invoke(runconf_ui_main.server_cli, ["--wait-for-boot"])
+
+        assert result.exit_code == 0, result.output
+        ((_, context), _) = captured_server[0]
+        assert context is None
+
+    def test_missing_apparatus_is_a_usage_error(self, captured_server):
+        result = CliRunner().invoke(runconf_ui_main.server_cli, [])
+
+        assert result.exit_code == 2
+        assert "Apparatus must be specified" in result.output
+        assert captured_server == []
+
+    def test_announces_the_bound_port(self, captured_server, capsys):
+        result = CliRunner().invoke(
+            runconf_ui_main.server_cli, ["-g", "127.0.0.1:0", *LOCAL_ARGS]
+        )
+        (_, kwargs) = captured_server[0]
+
+        kwargs["on_started"](43210)  # the port actually bound, not the 0 asked for
+
+        assert result.exit_code == 0
+        message = capsys.readouterr().out.strip()
+        assert message == "Booted runconf-ui server for dummy on 127.0.0.1:43210"
+
+
+def test_server_cli_runs_until_quit(capsys):
+    """The real command: waits for boot, serves, and exits on QUIT."""
+    thread = threading.Thread(
+        target=runconf_ui_main.server_cli.main,
+        args=(["-g", "127.0.0.1:0", "--wait-for-boot"],),
+        kwargs={"standalone_mode": False},
+        daemon=True,
+    )
+    thread.start()
+
+    output, deadline = "", time.monotonic() + 5
+    while "waiting for a boot request" not in output and time.monotonic() < deadline:
+        time.sleep(0.02)
+        output += capsys.readouterr().out
+    port = int(output.split("127.0.0.1:")[1].split(":")[0])
+
+    with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+        reply = RunconfServiceStub(channel).runconf_command(quit_request())
+
+    thread.join(timeout=5)
+    assert reply.response.outcome == SUCCESS
+    assert not thread.is_alive()
 
 
 # ---------------------------------------------------------------------------
