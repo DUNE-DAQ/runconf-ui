@@ -24,6 +24,8 @@ HELP_TEXT = """runconf-ui gRPC service
   open_configuration    - load the selected session; returns the node trees
   get/set_node_state    - inspect or change toggles and adjustable values
   reset_node_state      - drop unsaved changes (reopen the selected session)
+  get_node_groups       - every group with all its nodes (toggles, then adjustable)
+  get_configuration_info - what is open: version, files, session and object tree
   runconf_command:
     QUIT                - shut down without saving
     CREATE_QUIT         - save the open configuration, then shut down

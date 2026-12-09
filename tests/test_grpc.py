@@ -21,11 +21,13 @@ from runconfschema.configuration_access_pb2 import (
     DropDownSelection,
     Initialisation,
     Open,
+    RequestConfigurationInfo,
 )
 from runconfschema.main_controls_pb2 import RunconfCommand, RunconfCommandRequest
 from runconfschema.state_pb2 import (
     GroupNodes,
     NodeGroup,
+    RequestNodeGroups,
     RequestNodeStatus,
     RequestReset,
     RequestSetNodeValue,
@@ -36,10 +38,12 @@ from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
 from runconf_ui.grpc_service import service_base
 from runconf_ui.grpc_service.handlers import boot as boot_handlers
+from runconf_ui.grpc_service.handlers import nodes as node_handlers
 from runconf_ui.grpc_service.runconf_service import (
     RunconfService,
 )
 from runconf_ui.state_tree import NodeStatus, State
+from runconf_ui.utils.rendering import ConfigInfo, DrawItem
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -157,6 +161,17 @@ async def open_config(service, grpc_context=None):
 async def get_node(service, path, node_group=NodeGroup.TOGGLES, grpc_context=None):
     request = RequestNodeStatus(path=path, node_group=node_group)
     return await service.get_node_state(request, grpc_context or FakeContext())
+
+
+async def node_groups(service, grpc_context=None):
+    return await service.get_node_groups(
+        RequestNodeGroups(), grpc_context or FakeContext()
+    )
+
+
+async def config_info(service, grpc_context=None):
+    request = RequestConfigurationInfo()
+    return await service.get_configuration_info(request, grpc_context or FakeContext())
 
 
 async def command(service, cmd, grpc_context=None):
@@ -855,6 +870,102 @@ def unpack(reply, message_type):
 
 
 @pytest.mark.asyncio
+class TestGetNodeGroups:
+    @pytest_asyncio.fixture
+    async def open_service(self, service, deps, monkeypatch):
+        monkeypatch.setattr(
+            node_handlers,
+            "full_runconf_state",
+            lambda rc: [GroupNodes(group_id="Detector"), GroupNodes(group_id="Rates")],
+        )
+        await boot(service, FakeContext())
+        deps.backend.configuration = MagicMock(name="Configuration")  # config open
+        return service
+
+    async def test_returns_every_group(self, open_service):
+        q: asyncio.Queue = asyncio.Queue()
+        open_service._subscribers.add(q)
+
+        reply = await node_groups(open_service)
+
+        assert reply.response.outcome == SUCCESS
+        assert [g.group_id for g in reply.groups] == ["Detector", "Rates"]
+        assert q.empty()  # read-only
+
+    async def test_failure_is_a_fail_response(self, open_service, monkeypatch):
+        def broken(rc):
+            raise OSError("config unreadable")
+
+        monkeypatch.setattr(node_handlers, "full_runconf_state", broken)
+
+        reply = await node_groups(open_service)
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.message == "Failed to read node groups"
+        assert reply.response.error.message == "config unreadable"
+
+
+@pytest.mark.asyncio
+class TestGetConfigurationInfo:
+    @pytest_asyncio.fixture
+    async def booted_service(self, service, deps):
+        deps.backend.configuration = None
+        deps.backend.config_info = None
+        deps.backend.get_config_tree_items.return_value = []
+        await boot(service, FakeContext())
+        return service
+
+    async def test_before_a_config_is_open(self, booted_service):
+        reply = await config_info(booted_service)
+
+        assert reply.response.outcome == SUCCESS
+        assert not reply.config_open
+        assert reply.apparatus == "np04"
+        for name in ("daq_version", "config_file", "current_file", "session_name"):
+            assert not reply.HasField(name)
+        assert list(reply.config_tree) == []
+
+    async def test_with_a_config_open(self, booted_service, deps):
+        deps.backend.configuration = MagicMock(name="Configuration")
+        deps.backend.config_info = ConfigInfo(
+            daq_version=None,
+            apparatus="np04",
+            config_file=Path("/confs/np04.data.xml"),
+            current_file="/tmp/np04.data.xml",
+            session_name="np04-session",
+        )
+        deps.backend.get_config_tree_items.return_value = [
+            DrawItem(
+                "segments",
+                children=[DrawItem("root@Segment", State.EXCLUDED)],
+            )
+        ]
+
+        reply = await config_info(booted_service)
+
+        assert reply.config_open
+        assert not reply.HasField("daq_version")  # None stays unset
+        assert reply.config_file == "/confs/np04.data.xml"
+        assert reply.session_name == "np04-session"
+        (relationship,) = reply.config_tree
+        assert relationship.label == "segments"
+        assert not relationship.HasField("state")
+        (segment,) = relationship.children
+        assert (segment.label, segment.state) == (
+            "root@Segment",
+            NodeStatusRpc.EXCLUDED,
+        )
+
+    async def test_tree_failure_is_a_fail_response(self, booted_service, deps):
+        deps.backend.get_config_tree_items.side_effect = OSError("gone")
+
+        reply = await config_info(booted_service)
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.message == "Failed to read configuration"
+
+
+@pytest.mark.asyncio
 class TestRunconfCommand:
     @pytest_asyncio.fixture
     async def open_service(self, service, deps, monkeypatch):
@@ -988,7 +1099,7 @@ NEEDS_BOOT = [
     "open_configuration",
     "get_configuration_info",  # reports config_open itself, so no open config needed
 ]
-NEEDS_OPEN = ["get_node_state", "set_node_state", "reset_node_state"]
+NEEDS_OPEN = ["get_node_state", "set_node_state", "reset_node_state", "get_node_groups"]
 
 
 class TestRpcHandlers:
@@ -1152,6 +1263,36 @@ class TestBootIntegration:
         assert path in [list(n.node_path) for n in off.nodes]
         assert read.nodes[0].node_state == NodeStatusRpc.EXCLUDED
         assert on.response.outcome == OutcomeFlag.SUCCESS, on.response
+
+    @pytest.mark.asyncio
+    async def test_groups_and_info_on_real_backend(
+        self, dummy_context, tmp_config_path
+    ):
+        service = RunconfService()
+        request = BootRequest(
+            apparatus=dummy_context.apparatus,
+            manager_type=str(dummy_context.repo_type),
+            conf_directory=str(dummy_context.conf_directory),
+            output_directory=str(dummy_context.output_directory),
+        )
+        try:
+            await service.boot(request, FakeContext())
+            before = await config_info(service)
+            await select(service, "session", str(tmp_config_path))
+            opened = await open_config(service)
+            groups = await node_groups(service)
+            info = await config_info(service)
+        finally:
+            shutdown_executor(service)
+
+        assert not before.config_open
+        assert groups.response.outcome == OutcomeFlag.SUCCESS, groups.response
+        assert [g.group_id for g in groups.groups] == [
+            g.group_id for g in opened.groups
+        ]
+        assert info.config_open
+        assert info.session_name == "local-1x1-config"
+        assert info.config_tree
 
     @pytest.mark.asyncio
     async def test_reset_on_real_backend(self, dummy_context, tmp_config_path):
