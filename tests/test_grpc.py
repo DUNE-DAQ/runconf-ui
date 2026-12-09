@@ -24,6 +24,7 @@ from runconfschema.state_pb2 import (
     GroupNodes,
     NodeGroup,
     RequestNodeStatus,
+    RequestReset,
     RequestSetNodeValue,
 )
 from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
@@ -153,6 +154,10 @@ async def open_config(service, grpc_context=None):
 async def get_node(service, path, node_group=NodeGroup.TOGGLES, grpc_context=None):
     request = RequestNodeStatus(path=path, node_group=node_group)
     return await service.get_node_state(request, grpc_context or FakeContext())
+
+
+async def reset_nodes(service, grpc_context=None):
+    return await service.reset_node_state(RequestReset(), grpc_context or FakeContext())
 
 
 async def set_node(
@@ -612,6 +617,10 @@ class NodeStore:
             }
         }
 
+    def reopen(self):
+        """What open_selected_session does: back to the values in the saved config."""
+        self.crt.value, self.plane1.value, self.rate.value = True, True, 10
+
     def toggle(self, group_id, node_id):
         node = {"crt": self.crt, "crt__plane1": self.plane1}[node_id]
         node.value = not node.value
@@ -635,6 +644,7 @@ class TestNodeState:
         deps.backend.get_adjustable_values.side_effect = store.adjustable
         deps.backend.toggle.side_effect = store.toggle
         deps.backend.set_value.side_effect = store.set_value
+        deps.backend.open_selected_session.side_effect = store.reopen
         await boot(service, FakeContext())
         deps.backend.configuration = MagicMock(name="Configuration")  # config open
         return store
@@ -761,6 +771,70 @@ class TestNodeState:
         assert subscriber.empty()
 
 
+@pytest.mark.asyncio
+class TestResetNodeState:
+    """reset_node_state reopens the selected session, dropping unsaved changes."""
+
+    @pytest_asyncio.fixture
+    async def store(self, service, deps, monkeypatch):
+        monkeypatch.setattr(
+            service_base,
+            "full_runconf_state",
+            lambda rc: [GroupNodes(group_id="Detector")],
+        )
+        store = NodeStore()
+        deps.backend.get_excludable_values.side_effect = store.excludable
+        deps.backend.get_adjustable_values.side_effect = store.adjustable
+        deps.backend.toggle.side_effect = store.toggle
+        deps.backend.open_selected_session.side_effect = store.reopen
+        deps.backend.get_current_session.return_value = None
+        await boot(service, FakeContext())
+        deps.backend.configuration = MagicMock(name="Configuration")  # config open
+        return store
+
+    async def test_restores_and_returns_every_node(self, service, store, deps):
+        await set_node(
+            service, ["Detector", "crt"], node_status_value=NodeStatusRpc.EXCLUDED
+        )
+
+        reply = await reset_nodes(service)
+
+        assert reply.response.outcome == SUCCESS
+        deps.backend.open_selected_session.assert_called_once()
+        states = {tuple(n.node_path): n.node_state for n in reply.nodes}
+        assert states == {
+            ("Detector", "crt"): NodeStatusRpc.INCLUDED,
+            ("Detector", "crt", "plane1"): NodeStatusRpc.INCLUDED,
+            ("Rates", "trigger", "rate"): NodeStatusRpc.INCLUDED,
+        }
+
+    async def test_publishes_a_snapshot(self, service, store):
+        q: asyncio.Queue = asyncio.Queue()
+        service._subscribers.add(q)
+        ctx = FakeContext()
+
+        await reset_nodes(service, ctx)
+
+        snapshot = q.get_nowait().snapshot
+        assert snapshot.config_open
+        assert [g.group_id for g in snapshot.groups] == ["Detector"]
+        assert ctx.trailing_metadata == ((service.revision_key, "1"),)
+
+    async def test_failure_is_a_fail_response(self, service, store, deps):
+        deps.backend.open_selected_session.side_effect = RunconfUIException(
+            "No session selected!"
+        )
+        q: asyncio.Queue = asyncio.Queue()
+        service._subscribers.add(q)
+
+        reply = await reset_nodes(service)
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.message == "Reset failed"
+        assert reply.response.error.message == "No session selected!"
+        assert q.empty()
+
+
 # ---------------------------------------------------------------------------
 # Refusals before boot / without an open configuration
 # ---------------------------------------------------------------------------
@@ -772,7 +846,7 @@ NEEDS_BOOT = [
     "open_configuration",
     "get_configuration_info",  # reports config_open itself, so no open config needed
 ]
-NEEDS_OPEN = ["get_node_state", "set_node_state"]
+NEEDS_OPEN = ["get_node_state", "set_node_state", "reset_node_state"]
 
 
 class TestRpcHandlers:
@@ -936,6 +1010,35 @@ class TestBootIntegration:
         assert path in [list(n.node_path) for n in off.nodes]
         assert read.nodes[0].node_state == NodeStatusRpc.EXCLUDED
         assert on.response.outcome == OutcomeFlag.SUCCESS, on.response
+
+    @pytest.mark.asyncio
+    async def test_reset_on_real_backend(self, dummy_context, tmp_config_path):
+        service = RunconfService()
+        request = BootRequest(
+            apparatus=dummy_context.apparatus,
+            manager_type=str(dummy_context.repo_type),
+            conf_directory=str(dummy_context.conf_directory),
+            output_directory=str(dummy_context.output_directory),
+        )
+        try:
+            await service.boot(request, FakeContext())
+            await select(service, "session", str(tmp_config_path))
+            opened = await open_config(service)
+            path = next(
+                list(n.node_path)
+                for g in opened.groups
+                if g.node_group == NodeGroup.TOGGLES
+                for n in g.nodes
+                if n.node_state == NodeStatusRpc.INCLUDED
+            )
+            await set_node(service, path, node_status_value=NodeStatusRpc.EXCLUDED)
+            reply = await reset_nodes(service)
+            after = await get_node(service, path)
+        finally:
+            shutdown_executor(service)
+
+        assert reply.response.outcome == OutcomeFlag.SUCCESS, reply.response
+        assert after.nodes[0].node_state == NodeStatusRpc.INCLUDED
 
     @pytest.mark.asyncio
     async def test_empty_conf_directory_aborts_internal(self, tmp_path, save_path):
