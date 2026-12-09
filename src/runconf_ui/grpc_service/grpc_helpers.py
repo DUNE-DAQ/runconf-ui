@@ -4,10 +4,10 @@ from pathlib import Path
 from typing import Any
 
 from runconfschema.bootstrap_pb2 import BootRequest
-from runconfschema.configuration_access_pb2 import ConfigTreeNode
-from runconfschema.state_pb2 import GroupNodes, NodeGroup, NodeStatusInfo
-from runconfschema.main_controls_pb2 import RunconfCommandResponse
 from runconfschema.common_pb2 import Response
+from runconfschema.configuration_access_pb2 import ConfigTreeNode
+from runconfschema.main_controls_pb2 import RunconfCommandResponse
+from runconfschema.state_pb2 import GroupNodes, NodeGroup, NodeStatusInfo
 from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
 
 from runconf_ui import Runconf, RunconfContext
