@@ -54,13 +54,13 @@ class NodeHandlers(RunconfServiceBase):
 
 
     # Okay let's now do a full reset
-    async def reset_node_states(
+    async def reset_node_state(
         self, request: state_pb2.RequestReset, context: grpc.aio.ServicerContext
     ) -> state_pb2.ResponseNodeStatus:
         """Resets the entire backend."""
         async with rpc_scope(self, context):
             self._check_config_open()
-            return await self.run_in_thread(self._reset_node_states, request)
+            return await self.run_in_thread(self._reset_node_state, request)
 
     def _set_node_state(
         self, request: state_pb2.RequestSetNodeValue
@@ -98,10 +98,10 @@ class NodeHandlers(RunconfServiceBase):
             self.publish(nodes=reply)
         return reply
 
-    def _reset_node_states(self, request: state_pb2.RequestReset)->state_pb2.ResponseNodeStatus:
+    def _reset_node_state(self, request: state_pb2.RequestReset)->state_pb2.ResponseNodeStatus:
         try:
             self.runconf.open_selected_session()
-            self.publish(snapshot=runconf_node_states(self.runconf))
+            self.publish(snapshot=self._server_state())
         except _EXPECTED_ERRORS as e:
             return state_pb2.ResponseNodeStatus(response=fail("Reset failed", e))
         return state_pb2.ResponseNodeStatus(
