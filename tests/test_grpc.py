@@ -13,13 +13,16 @@ from unittest.mock import MagicMock, sentinel
 import grpc
 import pytest
 import pytest_asyncio
+from google.protobuf.wrappers_pb2 import StringValue
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.common_pb2 import OutcomeFlag
 from runconfschema.configuration_access_pb2 import (
+    ConfigurationOutcome,
     DropDownSelection,
     Initialisation,
     Open,
 )
+from runconfschema.main_controls_pb2 import RunconfCommand, RunconfCommandRequest
 from runconfschema.state_pb2 import (
     GroupNodes,
     NodeGroup,
@@ -154,6 +157,11 @@ async def open_config(service, grpc_context=None):
 async def get_node(service, path, node_group=NodeGroup.TOGGLES, grpc_context=None):
     request = RequestNodeStatus(path=path, node_group=node_group)
     return await service.get_node_state(request, grpc_context or FakeContext())
+
+
+async def command(service, cmd, grpc_context=None):
+    request = RunconfCommandRequest(command=cmd)
+    return await service.runconf_command(request, grpc_context or FakeContext())
 
 
 async def reset_nodes(service, grpc_context=None):
@@ -833,6 +841,140 @@ class TestResetNodeState:
         assert reply.response.message == "Reset failed"
         assert reply.response.error.message == "No session selected!"
         assert q.empty()
+
+
+# ---------------------------------------------------------------------------
+# runconf_command
+# ---------------------------------------------------------------------------
+
+
+def unpack(reply, message_type):
+    out = message_type()
+    assert reply.details.Unpack(out)
+    return out
+
+
+@pytest.mark.asyncio
+class TestRunconfCommand:
+    @pytest_asyncio.fixture
+    async def open_service(self, service, deps, monkeypatch):
+        monkeypatch.setattr(
+            service_base,
+            "full_runconf_state",
+            lambda rc: [GroupNodes(group_id="Detector")],
+        )
+        deps.backend.get_current_session.return_value = None
+        deps.backend.final_save_path = Path("saved/np04.data.xml")
+        await boot(service, FakeContext())
+        deps.backend.configuration = MagicMock(name="Configuration")  # config open
+        return service
+
+    @pytest.fixture
+    def subscriber(self, service):
+        q: asyncio.Queue = asyncio.Queue()
+        service._subscribers.add(q)
+        return q
+
+    # ---- no backend needed ----
+
+    async def test_quit_works_before_boot_and_requests_shutdown(
+        self, service, subscriber
+    ):
+        reply = await command(service, RunconfCommand.QUIT)
+
+        assert reply.response.outcome == SUCCESS
+        assert reply.command == RunconfCommand.QUIT
+        assert subscriber.get_nowait().shutdown == reply
+        assert service.quit_requested.is_set()
+
+    async def test_help_works_before_boot_and_changes_nothing(
+        self, service, subscriber
+    ):
+        reply = await command(service, RunconfCommand.HELP)
+
+        assert reply.response.outcome == SUCCESS
+        assert "runconf_command" in unpack(reply, StringValue).value
+        assert subscriber.empty()
+        assert not service.quit_requested.is_set()
+
+    async def test_unknown_command_aborts(self, service, grpc_context):
+        with pytest.raises(Aborted) as exc:
+            await command(service, 99, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.INVALID_ARGUMENT
+
+    @pytest.mark.parametrize("cmd", [RunconfCommand.CREATE_QUIT, RunconfCommand.RESET])
+    async def test_backend_commands_refused_before_boot(
+        self, service, grpc_context, cmd
+    ):
+        with pytest.raises(Aborted) as exc:
+            await command(service, cmd, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert exc.value.details == "Not booted; call boot first"
+
+    # ---- CREATE_QUIT ----
+
+    async def test_create_quit_saves_and_requests_shutdown(
+        self, open_service, deps, subscriber
+    ):
+        reply = await command(open_service, RunconfCommand.CREATE_QUIT)
+
+        assert reply.response.outcome == SUCCESS
+        deps.backend.save_config.assert_called_once()
+        saved = unpack(reply, StringValue).value
+        assert saved == str(Path("saved/np04.data.xml").absolute())
+        assert subscriber.get_nowait().shutdown == reply
+        assert open_service.quit_requested.is_set()
+
+    async def test_create_quit_without_open_config_fails(
+        self, open_service, deps, subscriber
+    ):
+        deps.backend.configuration = None
+
+        reply = await command(open_service, RunconfCommand.CREATE_QUIT)
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.message == "No configuration open; nothing to create"
+        deps.backend.save_config.assert_not_called()
+        assert subscriber.empty()
+        assert not open_service.quit_requested.is_set()
+
+    async def test_failed_save_does_not_shut_down(self, open_service, deps, subscriber):
+        deps.backend.save_config.side_effect = OSError("disk full")
+
+        reply = await command(open_service, RunconfCommand.CREATE_QUIT)
+
+        assert reply.response.outcome == FAIL
+        assert reply.response.message == "CREATE_QUIT failed"
+        assert reply.response.error.message == "disk full"
+        assert subscriber.empty()
+        assert not open_service.quit_requested.is_set()
+
+    # ---- RESET ----
+
+    async def test_reset_refused_without_open_config(
+        self, open_service, deps, grpc_context
+    ):
+        deps.backend.configuration = None
+
+        with pytest.raises(Aborted) as exc:
+            await command(open_service, RunconfCommand.RESET, grpc_context)
+
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        deps.backend.open_selected_session.assert_not_called()
+
+    async def test_reset_reopens_and_publishes_snapshot(
+        self, open_service, deps, subscriber
+    ):
+        reply = await command(open_service, RunconfCommand.RESET)
+
+        assert reply.response.outcome == SUCCESS
+        deps.backend.open_selected_session.assert_called_once()
+        groups = unpack(reply, ConfigurationOutcome).groups
+        assert [g.group_id for g in groups] == ["Detector"]
+        assert subscriber.get_nowait().snapshot.config_open
+        assert not open_service.quit_requested.is_set()
 
 
 # ---------------------------------------------------------------------------
