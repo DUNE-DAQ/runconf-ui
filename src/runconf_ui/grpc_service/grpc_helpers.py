@@ -6,6 +6,8 @@ from typing import Any
 from runconfschema.bootstrap_pb2 import BootRequest
 from runconfschema.configuration_access_pb2 import ConfigTreeNode
 from runconfschema.state_pb2 import GroupNodes, NodeGroup, NodeStatusInfo
+from runconfschema.main_controls_pb2 import RunconfCommandResponse
+from runconfschema.common_pb2 import Response
 from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
 
 from runconf_ui import Runconf, RunconfContext
@@ -143,4 +145,11 @@ def runconf_node_states(runconf: Runconf) -> dict[PathKey, NodeStatusInfo]:
             for status in nodes.values():
                 info = node_to_rpc(group_id, status, node_group)
                 out[(str(node_group), *info.node_path)] = info
+    return out
+
+
+def runconf_command_response(cmd, response: Response, details=None) -> RunconfCommandResponse:
+    out = RunconfCommandResponse(command=cmd, response=response)
+    if details is not None:
+        out.details.Pack(details)
     return out
