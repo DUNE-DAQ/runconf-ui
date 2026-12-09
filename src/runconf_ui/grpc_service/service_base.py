@@ -50,6 +50,14 @@ class RunconfServiceBase(LockedMixin, QueueMixin):
         if self._runconf.configuration is None:
             raise RunconfGrpcAbort(grpc.StatusCode.FAILED_PRECONDITION, _NOT_OPEN)
 
+    def _reset(self) -> subscription_pb2.ServerState:
+        """Reopen the selected session, dropping unsaved changes, and publish the
+        fresh state. Used by reset_node_state and the RESET command."""
+        self.runconf.open_selected_session()
+        state = self._server_state()
+        self.publish(snapshot=state)
+        return state
+
     # ---- messages built from backend state ----
 
     def _initialisation(self) -> configuration_access_pb2.Initialisation:

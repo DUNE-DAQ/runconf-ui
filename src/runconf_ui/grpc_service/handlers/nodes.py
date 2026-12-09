@@ -100,11 +100,9 @@ class NodeHandlers(RunconfServiceBase):
 
     def _reset_node_state(self, request: state_pb2.RequestReset)->state_pb2.ResponseNodeStatus:
         try:
-            self.runconf.open_selected_session()
-            self.publish(snapshot=self._server_state())
+            self._reset()
         except _EXPECTED_ERRORS as e:
             return state_pb2.ResponseNodeStatus(response=fail("Reset failed", e))
         return state_pb2.ResponseNodeStatus(
             response=ok("Reset"), nodes=list(runconf_node_states(self.runconf).values())
         )
-
