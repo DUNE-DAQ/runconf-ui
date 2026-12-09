@@ -23,8 +23,13 @@ _NOT_OPEN = "No configuration open; call open_configuration first"
 class RunconfServiceBase(LockedMixin, QueueMixin):
     """The backend, the precondition checks, and the messages built from backend state."""
 
-    def __init__(self):
-        self._runconf: Runconf | None = None  # Set by boot
+    def __init__(self, log_to_terminal: bool = True):
+        """
+        :param log_to_terminal: also log to the terminal. Turn off when the server
+            shares a process with the TUI, or the logs draw over it.
+        """
+        self._log_to_terminal = log_to_terminal
+        self._runconf: Runconf | None = None  # Set by boot / start
         # Dropdown values go over the wire as strings; map them back to the
         # backend's own values (e.g. Path for local sessions). Set by _dropdowns.
         self._choices: dict[str, dict[str, Any]] = {}
