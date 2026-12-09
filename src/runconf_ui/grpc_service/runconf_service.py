@@ -5,9 +5,15 @@ The RPCs live in handlers/, one module per area; shared state and helpers in
 service_base.py. RunconfService just combines them.
 """
 
-from runconfschema import runconf_services_pb2_grpc, subscription_pb2
+from runconfschema import runconf_services_pb2_grpc
 
-from .handlers import BootHandlers, CommandHandlers, ConfigurationHandlers, NodeHandlers
+from .handlers import (
+    BootHandlers,
+    CommandHandlers,
+    ConfigurationHandlers,
+    NodeHandlers,
+    SubscriptionHandlers,
+)
 
 
 # TODO Change this name
@@ -16,11 +22,14 @@ class RunconfService(
     ConfigurationHandlers,
     NodeHandlers,
     CommandHandlers,
+    SubscriptionHandlers,
     # Last, so its UNIMPLEMENTED defaults never shadow the handlers above
     runconf_services_pb2_grpc.RunconfServiceServicer,
 ):
-    # Streaming, so not a unary rpc_scope call: needs its own async generator over a subscriber queue
-    def subscribe(
-        self, request: subscription_pb2.RequestSubscribe, context
-    ) -> subscription_pb2.StateUpdate:
-        """Handles subscription requests for updates in the Runconf service."""
+    """One backend, booted once with a context shared by every frontend.
+
+    Boot either with ``start`` (the server's own CLI, through ``serve``) or with a
+    single ``boot`` RPC from whoever launches the server. Frontends then
+    ``subscribe``: they get a snapshot of the shared state, and from then on every
+    change any frontend makes, so they all show the same thing.
+    """
