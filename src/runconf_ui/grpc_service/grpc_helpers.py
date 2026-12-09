@@ -1,4 +1,4 @@
-'''Helpers for converting between gRPC and internal representations.'''
+"""Helpers for converting between gRPC and internal representations."""
 
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,8 @@ _STATE_TO_RPC = {
     State.EXCLUDED: NodeStatusRpc.EXCLUDED,
     State.PARENT_EXCLUDED: NodeStatusRpc.PARENT_EXCLUDED,
 }
+
+
 def set_typed_value(info: NodeStatusInfo, value: Any) -> None:
     """Fill the NodeStatusInfo.value oneof from a python value (None -> unset). (little bit hacky)"""
     if value is None:
@@ -95,7 +97,8 @@ def context_from_boot_request(request: BootRequest) -> RunconfContext:
         ops_url=opt("ops_url"),
         output_directory=Path(request.output_directory or "shifter-configs"),
     )
-    
+
+
 def full_runconf_state(runconf: Runconf):
     """Full node state: toggle groups, then adjustable groups."""
     excludable, adjustable = runconf.get_groups()
@@ -110,9 +113,7 @@ def full_runconf_state(runconf: Runconf):
             msg = GroupNodes(
                 group_id=group.id,
                 node_group=node_group,
-                nodes=[
-                    node_to_rpc(group.id, s, node_group) for s in index.values()
-                ],
+                nodes=[node_to_rpc(group.id, s, node_group) for s in index.values()],
                 systems=[
                     system_tree_to_rpc(
                         runconf.get_system_tree(system),
@@ -128,12 +129,10 @@ def full_runconf_state(runconf: Runconf):
             out.append(msg)
     return out
 
+
 def runconf_node_states(runconf: Runconf) -> dict[PathKey, NodeStatusInfo]:
     """Flat view of every toggle/adjustable node, keyed by full path."""
 
-    # Only doing assert here as no actual path can cause this to be None
-    assert runconf is not None, "Runconf service is not initialized."
-    
     out: dict[PathKey, NodeStatusInfo] = {}
     groups = (
         (NodeGroup.TOGGLES, runconf.get_excludable_values()),

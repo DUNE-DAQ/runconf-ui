@@ -1,14 +1,14 @@
 """
-Tests for the @rpc decorator (runconf_ui.grpc_service.rpc).
+Tests for rpc_scope (runconf_ui.grpc_service.rpc_scope).
 
 A small servicer built from LockedMixin + QueueMixin stands in for
-RunconfService, with a toy FSM as the guard. Unit tests drive the handlers with
-a fake ServicerContext; the last section runs them behind a real grpc.aio
-server. No conffwk dependency and no fixtures from conftest.py.
+RunconfService, with a toy FSM checked inside the scope. Its handlers are written
+the same way as RunconfService's. Unit tests drive them with a fake
+ServicerContext; the last section runs them behind a real grpc.aio server.
+No conffwk dependency and no fixtures from conftest.py.
 """
 
 import asyncio
-import inspect
 import threading
 from enum import Enum, auto
 
@@ -21,7 +21,7 @@ from runconfschema.subscription_pb2 import StateUpdate
 
 from runconf_ui.exceptions import RunconfGrpcAbort
 from runconf_ui.grpc_service.mixins import LockedMixin, QueueMixin
-from runconf_ui.grpc_service.rpc_deco import rpc
+from runconf_ui.grpc_service.rpc_scope import rpc_scope
 
 pytestmark = pytest.mark.asyncio
 
@@ -38,18 +38,14 @@ class Phase(Enum):
     OPEN = auto()
 
 
-def require(*phases: Phase):
-    """Guard factory: only allow the call in the given phases."""
-
-    def guard(service: "Service") -> None:
-        service.guard_calls.append(threading.current_thread().name)
-        if service.phase not in phases:
-            raise RunconfGrpcAbort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f"not allowed in {service.phase.name}",
-            )
-
-    return guard
+def check(service, *phases: Phase) -> None:
+    """Toy state check, as RunconfService._require: refuse unless in ``phases``."""
+    service.check_calls.append(service._lock.locked())
+    if service.phase not in phases:
+        raise RunconfGrpcAbort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"not allowed in {service.phase.name}",
+        )
 
 
 class Service(LockedMixin, QueueMixin):
@@ -57,49 +53,68 @@ class Service(LockedMixin, QueueMixin):
         LockedMixin.__init__(self)
         QueueMixin.__init__(self, revision_key=revision_key)
         self.phase = Phase.NEW
-        self.guard_calls: list[str] = []
+        self.check_calls: list[bool] = []  # lock held at each check?
         self.release = threading.Event()  # used by `block`
         self.started = threading.Event()
 
-    @rpc()
-    def echo(self, request):
-        """Return the request unchanged."""
-        return request
+    async def echo(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(lambda: request)
 
-    @rpc()
-    def thread_name(self, request):
-        return threading.current_thread().name
+    async def thread_name(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(lambda: threading.current_thread().name)
 
-    @rpc(guard=require(Phase.NEW))
-    def boot(self, request):
+    async def boot(self, request, context):
+        async with rpc_scope(self, context):
+            check(self, Phase.NEW)
+            return await self.run_in_thread(self._boot)
+
+    def _boot(self):
         self.phase = Phase.BOOTED
         self.publish(nodes=ResponseNodeStatus())
         return "booted"
 
-    @rpc(guard=require(Phase.BOOTED, Phase.OPEN))
-    def open(self, request):
+    async def open(self, request, context):
+        async with rpc_scope(self, context):
+            check(self, Phase.BOOTED, Phase.OPEN)
+            return await self.run_in_thread(self._open)
+
+    def _open(self):
         self.phase = Phase.OPEN
         self.publish(nodes=ResponseNodeStatus())
         return "opened"
 
-    @rpc()
-    def publish_twice(self, request):
+    async def publish_twice(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(self._publish_twice, request)
+
+    def _publish_twice(self, request):
         self.publish(nodes=ResponseNodeStatus())
         self.publish(nodes=ResponseNodeStatus())
         return request
 
-    @rpc()
-    def publish_then_abort(self, request):
+    async def publish_then_abort(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(self._publish_then_abort)
+
+    def _publish_then_abort(self):
         self.publish(nodes=ResponseNodeStatus())
         raise RunconfGrpcAbort(grpc.StatusCode.INVALID_ARGUMENT, "bad request")
 
-    @rpc()
-    def publish_then_crash(self, request):
+    async def publish_then_crash(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(self._publish_then_crash)
+
+    def _publish_then_crash(self):
         self.publish(nodes=ResponseNodeStatus())
         raise RuntimeError("kaboom")
 
-    @rpc()
-    def block(self, request):
+    async def block(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(self._block, request)
+
+    def _block(self, request):
         self.started.set()
         self.release.wait(5)
         self.publish(nodes=ResponseNodeStatus())
@@ -160,23 +175,6 @@ def revision_md(revision: int) -> tuple:
 
 
 # ---------------------------------------------------------------------------
-# Decorated handler shape
-# ---------------------------------------------------------------------------
-
-
-class TestHandlerShape:
-    async def test_handler_is_a_coroutine_function(self):
-        assert inspect.iscoroutinefunction(Service.echo)
-
-    async def test_wraps_keeps_name_and_docstring(self):
-        assert Service.echo.__name__ == "echo"
-        assert Service.echo.__doc__ == "Return the request unchanged."
-
-    async def test_original_method_is_reachable(self):
-        assert Service.echo.__wrapped__(None, "x") == "x"
-
-
-# ---------------------------------------------------------------------------
 # Successful calls
 # ---------------------------------------------------------------------------
 
@@ -232,22 +230,21 @@ class TestSuccess:
 
 
 # ---------------------------------------------------------------------------
-# Guards (FSM)
+# State checks (FSM)
 # ---------------------------------------------------------------------------
 
 
-class TestGuard:
-    async def test_guard_allows_call_in_right_state(self, service, ctx):
+class TestStateCheck:
+    async def test_check_allows_call_in_right_state(self, service, ctx):
         assert await service.boot(None, ctx) == "booted"
         assert service.phase is Phase.BOOTED
 
-    async def test_guard_runs_on_backend_thread(self, service, ctx):
+    async def test_check_runs_under_the_lock(self, service, ctx):
         await service.boot(None, ctx)
 
-        (name,) = service.guard_calls
-        assert name.startswith("runconf-backend")
+        assert service.check_calls == [True]
 
-    async def test_guard_refusal_aborts_with_its_code_and_details(self, service, ctx):
+    async def test_check_refusal_aborts_with_its_code_and_details(self, service, ctx):
         with pytest.raises(Aborted):
             await service.open(None, ctx)
 
@@ -256,24 +253,24 @@ class TestGuard:
         assert details == "not allowed in NEW"
         assert metadata == revision_md(0)
 
-    async def test_guard_refusal_skips_method(self, service, ctx):
+    async def test_check_refusal_skips_method(self, service, ctx):
         with pytest.raises(Aborted):
             await service.open(None, ctx)
 
         assert service.phase is Phase.NEW
 
-    async def test_guard_sees_state_from_previous_call(self, service, ctx):
+    async def test_check_sees_state_from_previous_call(self, service, ctx):
         await service.boot(None, ctx)
         assert await service.open(None, FakeContext()) == "opened"
 
         with pytest.raises(Aborted):
             await service.boot(None, FakeContext())
 
-    async def test_unguarded_method_runs_in_any_state(self, service, ctx):
+    async def test_unchecked_method_runs_in_any_state(self, service, ctx):
         service.phase = Phase.OPEN
 
         assert await service.echo("x", ctx) == "x"
-        assert service.guard_calls == []
+        assert service.check_calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -342,9 +339,9 @@ class TestFailures:
 
     async def test_requires_both_mixins(self):
         class OnlyLocked(LockedMixin):
-            @rpc()
-            def echo(self, request):
-                return request
+            async def echo(self, request, context):
+                async with rpc_scope(self, context):
+                    return request
 
         svc = OnlyLocked()
         try:
@@ -435,14 +432,18 @@ class WireService(LockedMixin, QueueMixin):
         LockedMixin.__init__(self)
         QueueMixin.__init__(self, revision_key=revision_key)
         self.phase = Phase.NEW
-        self.guard_calls: list[str] = []
+        self.check_calls: list[bool] = []
 
-    @rpc()
-    def echo(self, request):
-        return request
+    async def echo(self, request, context):
+        async with rpc_scope(self, context):
+            return await self.run_in_thread(lambda: request)
 
-    @rpc(guard=require(Phase.NEW))
-    def boot(self, request):
+    async def boot(self, request, context):
+        async with rpc_scope(self, context):
+            check(self, Phase.NEW)
+            return await self.run_in_thread(self._boot)
+
+    def _boot(self):
         self.phase = Phase.BOOTED
         self.publish(nodes=ResponseNodeStatus())
         return StateUpdate(revision=self._revision)
@@ -493,13 +494,13 @@ class TestOverTheWire:
         assert (await call).revision == 7
         assert revision_of(await call.trailing_metadata()) == "0"
 
-    async def test_guarded_call_updates_revision(self, wire):
+    async def test_checked_call_updates_revision(self, wire):
         call = wire("Boot")(StateUpdate())
 
         assert (await call).revision == 1
         assert revision_of(await call.trailing_metadata()) == "1"
 
-    async def test_guard_refusal_reaches_client(self, wire):
+    async def test_check_refusal_reaches_client(self, wire):
         await wire("Boot")(StateUpdate())
 
         with pytest.raises(aio.AioRpcError) as exc:
