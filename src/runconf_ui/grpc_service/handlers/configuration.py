@@ -5,6 +5,7 @@ Choosing and opening a configuration: dropdowns, open_configuration, configurati
 import grpc
 from runconfschema import common_pb2, configuration_access_pb2
 
+from ..grpc_helpers import config_items_to_rpc
 from ..rpc_scope import rpc_scope
 from ..service_base import _EXPECTED_ERRORS, RunconfServiceBase
 from ..status_response import fail, ok
@@ -82,7 +83,7 @@ class ConfigurationHandlers(RunconfServiceBase):
         request: configuration_access_pb2.RequestConfigurationInfo,
         context: grpc.aio.ServicerContext,
     ) -> configuration_access_pb2.ConfigurationInfo:
-        """Retrieves the current configuration based on the provided request."""
+        """Summary of what is open: version, files, session and its object tree."""
         async with rpc_scope(self, context):
             self._check_booted()
             return await self.run_in_thread(self._get_configuration_info, request)
@@ -90,4 +91,22 @@ class ConfigurationHandlers(RunconfServiceBase):
     def _get_configuration_info(
         self, request: configuration_access_pb2.RequestConfigurationInfo
     ) -> configuration_access_pb2.ConfigurationInfo:
-        raise NotImplementedError  # TODO
+        out = configuration_access_pb2.ConfigurationInfo(
+            response=ok("Configuration info"),
+            config_open=self.runconf.configuration is not None,
+            apparatus=self.runconf.apparatus,
+        )
+        # Set once a configuration has been opened; the fields stay unset until then
+        info = self.runconf.config_info
+        if info is not None:
+            for name in ("daq_version", "config_file", "current_file", "session_name"):
+                value = getattr(info, name)
+                if value is not None:
+                    setattr(out, name, str(value))
+        try:
+            out.config_tree.extend(config_items_to_rpc(self.runconf.get_config_tree_items()))
+        except _EXPECTED_ERRORS as e:
+            return configuration_access_pb2.ConfigurationInfo(
+                response=fail("Failed to read configuration", e)
+            )
+        return out
