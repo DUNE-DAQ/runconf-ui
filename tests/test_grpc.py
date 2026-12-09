@@ -35,6 +35,7 @@ from runconfschema.state_pb2 import (
     RequestSetNodeValue,
 )
 from runconfschema.state_pb2 import NodeStatus as NodeStatusRpc
+from runconfschema.subscription_pb2 import RequestSubscribe
 
 from runconf_ui import RepoManagerType, RunconfContext
 from runconf_ui.exceptions import RunconfUIException
@@ -42,6 +43,7 @@ from runconf_ui.grpc_service import server as grpc_server
 from runconf_ui.grpc_service import service_base
 from runconf_ui.grpc_service.handlers import boot as boot_handlers
 from runconf_ui.grpc_service.handlers import nodes as node_handlers
+from runconf_ui.grpc_service.handlers import subscription as subscription_handlers
 from runconf_ui.grpc_service.runconf_service import (
     RunconfService,
 )
@@ -1135,10 +1137,10 @@ class TestRpcHandlers:
 # Handler groups combined into the service
 # ---------------------------------------------------------------------------
 
-UNARY_RPCS = ["boot", *NEEDS_BOOT, *NEEDS_OPEN, "runconf_command"]
+RPCS = ["boot", *NEEDS_BOOT, *NEEDS_OPEN, "runconf_command", "subscribe"]
 
 
-@pytest.mark.parametrize("name", UNARY_RPCS)
+@pytest.mark.parametrize("name", RPCS)
 def test_rpc_comes_from_a_handler_group_not_the_servicer_stub(name):
     from runconfschema.runconf_services_pb2_grpc import RunconfServiceServicer
 
@@ -1253,6 +1255,143 @@ def test_background_server_serves_and_stops():
 
     with pytest.raises(RuntimeError):  # backend thread released
         service._executor.submit(lambda: None)
+
+
+# ---------------------------------------------------------------------------
+# subscribe
+# ---------------------------------------------------------------------------
+
+
+def subscribe(service, grpc_context=None):
+    return service.subscribe(RequestSubscribe(), grpc_context or FakeContext())
+
+
+async def next_update(stream, timeout: float = 2):
+    """The stream's next message; a timeout instead of hanging if it never comes."""
+    return await asyncio.wait_for(anext(stream), timeout)
+
+
+@pytest.mark.asyncio
+class TestSubscribe:
+    @pytest_asyncio.fixture
+    async def booted_service(self, service, deps):
+        deps.backend.configuration = None
+        deps.backend.get_current_session.return_value = None
+        await boot(service, FakeContext())
+        return service
+
+    async def test_first_message_is_a_snapshot_at_the_current_revision(
+        self, booted_service
+    ):
+        await select(booted_service, "version", "v5.1.0")  # revision 1
+        stream = subscribe(booted_service)
+
+        first = await next_update(stream)
+        await stream.aclose()
+
+        assert first.revision == 1
+        assert first.HasField("snapshot")
+        assert dict(first.snapshot.selection) == {"version": "v5.2.0"}
+
+    async def test_streams_later_changes_in_order(self, booted_service):
+        stream = subscribe(booted_service)
+        await next_update(stream)
+
+        # Other calls still run while the stream is open: it doesn't hold the lock
+        await select(booted_service, "version", "v5.1.0")
+        await select(booted_service, "version", "v5.2.0")
+
+        revisions = [(await next_update(stream)).revision for _ in range(2)]
+        await stream.aclose()
+        assert revisions == [1, 2]
+
+    async def test_stream_ends_after_shutdown(self, booted_service):
+        stream = subscribe(booted_service)
+        await next_update(stream)
+
+        await command(booted_service, RunconfCommand.QUIT)
+
+        assert (await next_update(stream)).HasField("shutdown")
+        with pytest.raises(StopAsyncIteration):
+            await next_update(stream)
+        assert booted_service._subscribers == set()
+
+    async def test_closing_the_stream_unsubscribes(self, booted_service):
+        stream = subscribe(booted_service)
+        await next_update(stream)
+        assert len(booted_service._subscribers) == 1
+
+        await stream.aclose()
+
+        assert booted_service._subscribers == set()
+
+    async def test_slow_subscriber_is_dropped(self, booted_service, monkeypatch):
+        monkeypatch.setattr(subscription_handlers, "SUBSCRIBER_BUFFER", 1)
+        stream = subscribe(booted_service)
+        await next_update(stream)
+
+        # Nothing read in between: the second update overflows the queue
+        await select(booted_service, "version", "v5.1.0")
+        await select(booted_service, "version", "v5.2.0")
+
+        with pytest.raises(StopAsyncIteration):
+            await next_update(stream)
+        assert booted_service._subscribers == set()
+
+    async def test_refused_before_boot(self, service, grpc_context):
+        with pytest.raises(Aborted) as exc:
+            await next_update(subscribe(service, grpc_context))
+
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert exc.value.details == "Not booted; call boot first"
+        assert service._subscribers == set()
+        assert not service._lock.locked()
+
+    async def test_unreadable_state_aborts_internal(self, booted_service, deps):
+        deps.backend.get_sessions.side_effect = OSError("disk gone")
+        ctx = FakeContext()
+
+        with pytest.raises(Aborted) as exc:
+            await next_update(subscribe(booted_service, ctx))
+
+        assert exc.value.code == grpc.StatusCode.INTERNAL
+        assert exc.value.details == "Cannot read server state: disk gone"
+        assert booted_service._subscribers == set()
+
+
+@pytest.mark.asyncio
+async def test_frontend_sees_its_own_change_on_its_stream(deps):
+    """Over a real server: a change's reply carries the revision the stream reaches."""
+    deps.backend.configuration = None
+    deps.backend.get_current_session.return_value = None
+    server, service, port = await grpc_server.serve_async(
+        LOCALHOST, context=deps.ctx, log_to_terminal=False
+    )
+    try:
+        async with aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = RunconfServiceStub(channel)
+            stream = stub.subscribe(RequestSubscribe())
+            first = await asyncio.wait_for(stream.read(), 2)
+
+            call = stub.select_dropdown(
+                DropDownSelection(key="version", value="v5.1.0")
+            )
+            await call
+            metadata = {k: v for k, v in await call.trailing_metadata()}
+            change = await asyncio.wait_for(stream.read(), 2)
+
+            await stub.runconf_command(quit_request())
+            shutdown = await asyncio.wait_for(stream.read(), 2)
+            end = await asyncio.wait_for(stream.read(), 2)
+    finally:
+        await server.stop(None)
+        service.close()
+
+    assert first.HasField("snapshot")
+    assert change.HasField("snapshot")
+    assert change.revision == int(metadata[service.revision_key]) == first.revision + 1
+    assert shutdown.HasField("shutdown")
+    assert end is aio.EOF
 
 
 # ---------------------------------------------------------------------------

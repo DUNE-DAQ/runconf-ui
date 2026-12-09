@@ -19,6 +19,7 @@ from ..status_response import fail, ok
 # Shown by HELP. Keep in step with the RPCs that are implemented.
 HELP_TEXT = """runconf-ui gRPC service
   boot                  - (once, by the launcher) boot the backend with the shared context
+  subscribe             - (each frontend) a snapshot of the shared state, then every change
   initialise            - the dropdowns and their initial values
   select_dropdown       - pick 'version', then 'session'
   open_configuration    - load the selected session; returns the node trees
