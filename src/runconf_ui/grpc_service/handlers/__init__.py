@@ -4,5 +4,12 @@ from .boot import BootHandlers
 from .commands import CommandHandlers
 from .configuration import ConfigurationHandlers
 from .nodes import NodeHandlers
+from .subscription import SubscriptionHandlers
 
-__all__ = ["BootHandlers", "CommandHandlers", "ConfigurationHandlers", "NodeHandlers"]
+__all__ = [
+    "BootHandlers",
+    "CommandHandlers",
+    "ConfigurationHandlers",
+    "NodeHandlers",
+    "SubscriptionHandlers",
+]
