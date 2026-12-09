@@ -5,7 +5,7 @@ Reading and changing nodes (toggles and adjustable values) of the open configura
 import grpc
 from runconfschema import state_pb2
 
-from ..grpc_helpers import node_to_rpc, runconf_node_states
+from ..grpc_helpers import full_runconf_state, node_to_rpc, runconf_node_states
 from ..grpc_utils import diff_node_statuses, split_node_path
 from ..rpc_scope import rpc_scope
 from ..service_base import _EXPECTED_ERRORS, RunconfServiceBase
@@ -62,6 +62,14 @@ class NodeHandlers(RunconfServiceBase):
             self._check_config_open()
             return await self.run_in_thread(self._reset_node_state, request)
 
+    async def get_node_groups(
+        self, request: state_pb2.RequestNodeGroups, context: grpc.aio.ServicerContext
+    ) -> state_pb2.ResponseNodeGroups:
+        """Every group with all its nodes: toggle groups first, then adjustable."""
+        async with rpc_scope(self, context):
+            self._check_config_open()
+            return await self.run_in_thread(self._get_node_groups, request)
+
     def _set_node_state(
         self, request: state_pb2.RequestSetNodeValue
     ) -> state_pb2.ResponseNodeStatus:
@@ -106,3 +114,12 @@ class NodeHandlers(RunconfServiceBase):
         return state_pb2.ResponseNodeStatus(
             response=ok("Reset"), nodes=list(runconf_node_states(self.runconf).values())
         )
+
+    def _get_node_groups(
+        self, request: state_pb2.RequestNodeGroups
+    ) -> state_pb2.ResponseNodeGroups:
+        try:
+            groups = full_runconf_state(self.runconf)
+        except _EXPECTED_ERRORS as e:
+            return state_pb2.ResponseNodeGroups(response=fail("Failed to read node groups", e))
+        return state_pb2.ResponseNodeGroups(response=ok("Node groups"), groups=groups)
