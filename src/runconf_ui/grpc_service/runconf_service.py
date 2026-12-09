@@ -25,7 +25,10 @@ from runconf_ui.runconf import Runconf
 from .grpc_helpers import (
     context_from_boot_request,
     full_runconf_state,
+    node_to_rpc,
+    runconf_node_states,
 )
+from .grpc_utils import diff_node_statuses, split_node_path
 from .mixins import LockedMixin, QueueMixin
 from .rpc_deco import Guard, rpc
 
@@ -49,7 +52,6 @@ _REFUSAL = {
     ServiceState.NOT_BOOTED: "Not booted; call boot first",
     ServiceState.BOOTED: "No configuration open; call open_configuration first",
 }
-
 
 def requires(
     *allowed: ServiceState,
@@ -172,10 +174,65 @@ class RunconfService(runconf_services_pb2_grpc.RunconfServiceServicer, LockedMix
     @rpc(guard=_OPEN)
     def get_node_state(self, request: state_pb2.RequestNodeStatus) -> state_pb2.ResponseNodeStatus:
         '''Retrieves the state of a node based on the provided request.'''
+        
+        assert self._runconf is not None, "Runconf service is not initialized."
+        
+        lookup = (
+            self._runconf.get_adjustable_values
+            if request.node_group == state_pb2.NodeGroup.ADJUSTABLE
+            else self._runconf.get_excludable_values
+        )
+        try:
+            group_id, node_id = split_node_path(request.path)
+            status = lookup()[group_id][node_id]
+        except _EXPECTED_ERRORS as e:
+            return state_pb2.ResponseNodeStatus(
+                response=fail(f"Node {list(request.path)} not found", e)
+            )
+
+        return state_pb2.ResponseNodeStatus(
+            response=ok(f"Found {node_id}"),
+            nodes=[node_to_rpc(group_id, status, request.node_group)],
+        )
 
     @rpc(guard=_OPEN)
     def set_node_state(self, request: state_pb2.RequestSetNodeValue) -> state_pb2.ResponseNodeStatus:
         '''Sets the state of a node based on the provided request.'''
+        assert self._runconf is not None, "Runconf service is not initialized."
+
+        
+        kind = request.WhichOneof("node_value")
+        try:
+            group_id, node_id = split_node_path(request.path)
+            if kind is None:
+                raise ValueError("node_value not set")
+            if kind == "node_status_value":
+                if request.node_status_value == state_pb2.NodeStatus.PARENT_EXCLUDED:
+                    raise ValueError("PARENT_EXCLUDED is derived and cannot be set")
+                value = request.node_status_value == state_pb2.NodeStatus.INCLUDED
+            else:
+                value = getattr(request, kind)
+
+            before = runconf_node_states(self._runconf)
+            if request.node_group == state_pb2.NodeGroup.TOGGLES:
+                # Same path the TUI takes: toggle within the excludable collection.
+                current = self._runconf.get_excludable_values()[group_id][node_id]
+                if bool(value) != bool(current.node.get()):
+                    self._runconf.toggle(group_id, node_id)
+            else:
+                self._runconf.set_value(group_id, node_id, value)
+            changed = diff_node_statuses(before, runconf_node_states(self._runconf))
+        except _EXPECTED_ERRORS as e:
+            return state_pb2.ResponseNodeStatus(
+                response=fail(f"Failed to set {list(request.path)}", e)
+            )
+
+        reply = state_pb2.ResponseNodeStatus(
+            response=ok(f"Set {node_id} to {value}"), nodes=changed
+        )
+        if changed:
+            self.publish(nodes=reply)
+        return reply
 
     @rpc(guard=_BOOTED)
     def get_configuration_info(self, request: configuration_access_pb2.RequestConfigurationInfo) -> configuration_access_pb2.ConfigurationInfo:
