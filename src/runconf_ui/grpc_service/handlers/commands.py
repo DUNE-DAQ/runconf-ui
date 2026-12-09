@@ -12,7 +12,7 @@ from runconfschema.configuration_access_pb2 import ConfigurationOutcome
 from runconf_ui.exceptions import RunconfGrpcAbort
 from ..rpc_scope import rpc_scope
 from ..grpc_helpers import runconf_command_response
-from ..service_base import RunconfServiceBase, _EXPECTED_ERRORS, _NOT_BOOTED
+from ..service_base import RunconfServiceBase, _EXPECTED_ERRORS
 from ..status_response import fail, ok
 
 
@@ -56,8 +56,7 @@ class CommandHandlers(RunconfServiceBase):
 
         if cmd not in (RunconfCommand.CREATE_QUIT, RunconfCommand.RESET):
             raise RunconfGrpcAbort(grpc.StatusCode.INVALID_ARGUMENT, f"Unknown command {cmd}")
-        if self.runconf is None:
-            raise RunconfGrpcAbort(grpc.StatusCode.FAILED_PRECONDITION, _NOT_BOOTED)
+        self._check_booted()
 
         try:
             if cmd == RunconfCommand.CREATE_QUIT:
