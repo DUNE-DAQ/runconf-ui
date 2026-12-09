@@ -36,3 +36,7 @@ class LockedMixin:
             if not work.cancelled():
                 work.exception()  # mark any error as retrieved
             raise
+
+    def close(self) -> None:
+        """Release the backend thread. Call once the server has stopped."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
