@@ -88,3 +88,17 @@ class RefreshMessage(ApplicationMessage):
     This message causes the UI to redraw and update all displayed information
     from the current state.
     """
+
+
+class SharedStateChangedMessage(ApplicationMessage):
+    """Posted when the state shared by every frontend changed on the server.
+
+    Only gRPC backends send it (from their subscription thread, via
+    ``add_listener``), so that one frontend shows the changes another one makes.
+
+    :param change: the backend's StateChange (``kind``, ``revision``, ``message``)
+    """
+
+    def __init__(self, change) -> None:
+        super().__init__()
+        self.change = change

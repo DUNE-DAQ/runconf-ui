@@ -135,6 +135,43 @@ class FileSelect(Static):
         if len(opts) == 1:
             session_select.value = opts[0][1]
 
+    def show_selection(
+        self,
+        versions: list[str],
+        version: str | None,
+        sessions: list[str] | list[Path],
+        session: str | Path | None,
+    ) -> None:
+        """Show a version / session selection made elsewhere (e.g. another frontend).
+
+        Setting a Select's value normally posts Select.Changed, which would send the
+        selection straight back to the server (and from there to every frontend).
+        That is prevented here, and the open button is never pressed automatically.
+        """
+        version_select = self.query_one(VersionSelect)
+        session_select = self.query_one(SessionSelect)
+        with (
+            version_select.prevent(Select.Changed),
+            session_select.prevent(Select.Changed),
+        ):
+            version_select.set_options([(str(v), v) for v in versions])
+            if version in versions:
+                version_select.value = version
+            else:
+                version_select.clear()
+
+            session_select.set_options(
+                [(s.name if isinstance(s, Path) else s, s) for s in sessions]  # type: ignore
+            )
+            if session in sessions:
+                session_select.value = session
+            else:
+                session_select.clear()
+
+        session_select.disabled = not self._select_enabled(version_select)
+        open_button = self.query_one("#open_file_button", Button)
+        open_button.disabled = not self._select_enabled(session_select)
+
     def enable_session_select(self):
         """Enable or disable the session selector based on version selection.
 

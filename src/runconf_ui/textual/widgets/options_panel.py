@@ -60,7 +60,7 @@ class OptionsPanel(ScrollableContainer):
     def disable_selected(self):
         """Disable buttons to their initial configured disabled states."""
         for _, id, _, init_state in self.BUTTONS:
-            button = self.query_exactly_one(id)
+            button = self.query_exactly_one(f"#{id}", Button)
             button.disabled = init_state
 
     @on(Button.Pressed)

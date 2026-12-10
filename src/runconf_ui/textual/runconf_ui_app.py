@@ -66,6 +66,9 @@ class RunconfUIApp(App):
         """
         super().__init__(*args, **kwargs)
         self.backend = backend
+        # Revision of the shared state on screen (gRPC backends only), so a change
+        # this frontend already shows, such as its own, is not drawn twice
+        self._shown_revision = 0
         get_logger().debug("Initialised application")
 
     def on_mount(self) -> None:
@@ -77,9 +80,61 @@ class RunconfUIApp(App):
         self.theme = "catppuccin-latte"
         self.title = f"Runconf-Shifter-UI v{version('runconf_ui')}"
         self.switch_mode("main")
+        if self._is_shared:
+            # Redraw when any frontend (this one included) changes the shared state
+            self.backend.add_listener(  # type: ignore[attr-defined]
+                lambda change: self.post_message(
+                    runconf_msg.SharedStateChangedMessage(change)
+                )
+            )
         self.push_screen(LoadingScreen("Initialising..."))
         self.call_after_refresh(self._init_file_selects)
         get_logger().debug("Mounted")
+
+    @property
+    def _is_shared(self) -> bool:
+        """Whether the backend's state is shared with other frontends (gRPC)."""
+        return getattr(self.backend, "add_listener", None) is not None
+
+    # ------------------------------------------------------------------ #
+    # Changes made by other frontends                                      #
+    # ------------------------------------------------------------------ #
+
+    @on(runconf_msg.SharedStateChangedMessage)
+    def handle_shared_state_changed(
+        self, event: runconf_msg.SharedStateChangedMessage
+    ) -> None:
+        change = event.change
+        if change.kind == "shutdown":
+            self.exit(message=f"The runconf-ui server shut down: {change.message}")
+            return
+        if change.kind == "disconnected":
+            self.handle_exception_popup(
+                Exception(f"Lost the connection to the server: {change.message}")
+            )
+            return
+        if change.revision <= self._shown_revision:
+            return  # already on screen, e.g. this frontend's own change
+
+        get_logger().debug(
+            f"Showing shared {change.kind} at revision {change.revision}"
+        )
+        if change.kind == "snapshot":
+            # Dropdowns, opening or resetting: the node structure may have changed
+            self._show_file_selection()
+            self._refresh_included_info(load_fresh=True)
+        else:
+            self._refresh_included_info(load_fresh=False)
+
+    def _show_file_selection(self) -> None:
+        """Show the shared version / session selection on the file selects."""
+        for file_select in self.query(FileSelect):
+            file_select.show_selection(
+                self.backend.get_daq_versions(),
+                self.backend.get_current_version(),
+                self.backend.get_sessions(),
+                self.backend.get_current_session(),
+            )
 
     # ------------------------------------------------------------------ #
     # File select handlers                                                 #
@@ -213,6 +268,9 @@ class RunconfUIApp(App):
     def _refresh_included_info(self, load_fresh: bool = False) -> None:
 
         get_logger().debug("Refreshing included info")
+        # Read first: the cache may move on while we draw, and that change will
+        # arrive as its own SharedStateChangedMessage
+        revision = getattr(self.backend, "revision", None) if self._is_shared else None
 
         dis_info = self.backend.get_excludable_values()
         adj_info = self.backend.get_adjustable_values()
@@ -247,9 +305,17 @@ class RunconfUIApp(App):
         if file_select:
             file_select.first().update_text(self.backend.info_text)
 
+        if revision is not None:
+            self._shown_revision = max(self._shown_revision, revision)
         self.refresh()
 
     def _init_file_selects(self) -> None:
+        if self._is_shared and self.backend.get_current_version() is not None:
+            # Joining a server another frontend already uses: show its selection
+            # (and any open config) rather than applying defaults, which would
+            # send a new selection and reset the shared session for everyone
+            self._join_shared_state()
+            return
         try:
             versions = self.backend.get_daq_versions()
             get_logger().debug(f"Initialising file selects with {versions}")
@@ -264,3 +330,14 @@ class RunconfUIApp(App):
             if isinstance(self.screen, LoadingScreen):
                 self.pop_screen()
             self.handle_exception_popup(e)
+
+    def _join_shared_state(self) -> None:
+        try:
+            self._show_file_selection()
+            self._refresh_included_info(load_fresh=True)
+        except Exception as e:
+            get_logger().exception(e)
+            self.handle_exception_popup(e)
+        finally:
+            if isinstance(self.screen, LoadingScreen):
+                self.pop_screen()

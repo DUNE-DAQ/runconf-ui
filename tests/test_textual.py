@@ -2,7 +2,9 @@
 Tests for the Textual TUI layer using pytest + pytest-asyncio.
 """
 
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +17,7 @@ from runconf_ui.state_tree import Group, Leaf, NodeStatus, State
 from runconf_ui.textual.runconf_ui_app import RunconfUIApp
 from runconf_ui.textual.screens import (
     CreateScreen,
+    ExceptionScreen,
     HelpScreen,
     LoadingScreen,
     MainScreen,
@@ -450,3 +453,132 @@ async def test_adjustable_tabs_have_content(loaded_pilot):
     )
 
     assert tabbed.tab_count >= 1
+
+
+# ---------------------------------------------------------------------------
+# Shared state: several frontends on one gRPC server
+# ---------------------------------------------------------------------------
+
+
+def _shared(backend, version=None, session=None):
+    """Make a stub backend look like a gRPC one, shared with other frontends."""
+    listeners = []
+    backend.add_listener = MagicMock(side_effect=listeners.append)
+    backend.revision = 0
+    backend.get_current_version.return_value = version
+    backend.get_current_session.return_value = session
+    return listeners
+
+
+def _remote_change(backend, listeners, kind, revision, message=""):
+    """A change arriving from the subscription thread, as TextualRpcBackend sends it."""
+    backend.revision = revision
+    change = SimpleNamespace(kind=kind, revision=revision, message=message)
+    thread = threading.Thread(target=lambda: [cb(change) for cb in listeners])
+    thread.start()
+    thread.join()
+
+
+async def test_registers_for_shared_changes():
+    backend = _make_backend()
+    _shared(backend)
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        backend.add_listener.assert_called_once()
+
+
+async def test_other_frontends_toggle_is_shown():
+    backend = _loaded_backend()
+    listeners = _shared(backend, version=Path("/fake/v1"))
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        assert "node_included" in pilot.app.query_one("#Readout", Button).classes
+
+        readout = backend.get_excludable_values.return_value["Detector"]["Readout"]
+        readout.state = State.EXCLUDED
+        _remote_change(backend, listeners, "nodes", revision=1)
+        await pilot.pause()
+
+        assert "node_excluded" in pilot.app.query_one("#Readout", Button).classes
+        backend.toggle.assert_not_called()
+
+
+async def test_change_already_on_screen_is_not_redrawn():
+    backend = _loaded_backend()
+    listeners = _shared(backend, version=Path("/fake/v1"))
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        pilot.app._shown_revision = 3  # e.g. this frontend's own change, drawn already
+        reads = backend.get_excludable_values.call_count
+
+        _remote_change(backend, listeners, "nodes", revision=3)
+        await pilot.pause()
+
+        assert backend.get_excludable_values.call_count == reads
+
+
+async def test_other_frontends_selection_is_shown_without_sending_it_back():
+    backend = _make_backend()
+    listeners = _shared(backend)
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        backend.set_daq_version.reset_mock()
+        backend.set_daq_session.reset_mock()
+
+        session = Path("/fake/v1/session-b.data.xml")
+        backend.get_current_version.return_value = Path("/fake/v2")
+        backend.get_current_session.return_value = session
+        _remote_change(backend, listeners, "snapshot", revision=1)
+        await pilot.pause()
+
+        app = pilot.app
+        assert app.query_one(VersionSelect).value == Path("/fake/v2")
+        assert app.query_one(SessionSelect).value == session
+        assert not app.query_one(SessionSelect).disabled
+        assert not app.query_one("#open_file_button", Button).disabled
+        # Showing it must not echo the selection back to the server
+        backend.set_daq_version.assert_not_called()
+        backend.set_daq_session.assert_not_called()
+        backend.open_selected_session.assert_not_called()
+
+
+async def test_joining_shows_the_shared_selection_without_resetting_it():
+    session = Path("/fake/v1/session-a.data.xml")
+    backend = _make_backend(versions=[Path("/fake/v1")])  # one version: auto-selected
+    _shared(backend, version=Path("/fake/v1"), session=session)
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+
+        assert pilot.app.query_one(SessionSelect).value == session
+        assert not isinstance(pilot.app.screen, LoadingScreen)
+        backend.set_daq_version.assert_not_called()
+        backend.set_daq_session.assert_not_called()
+
+
+async def test_server_shutdown_closes_the_frontend():
+    backend = _make_backend()
+    listeners = _shared(backend)
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        _remote_change(backend, listeners, "shutdown", revision=1, message="Bye")
+        await pilot.pause()
+
+        assert not pilot.app.is_running
+
+
+async def test_lost_connection_is_reported():
+    backend = _make_backend()
+    listeners = _shared(backend)
+
+    async with _app(backend).run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        _remote_change(backend, listeners, "disconnected", revision=0, message="gone")
+        await pilot.pause()
+
+        assert isinstance(pilot.app.screen, ExceptionScreen)
