@@ -6,7 +6,7 @@ on:
       - develop
       - patch/*
       - prep-release/*
-      - *feature*
+      - hwallace/feature/client_server
   schedule:
     - cron: '0 0 * * 0-4'  # Every Sunday at midnight UTC
 
@@ -46,6 +46,18 @@ jobs:
           source env.sh
           dbt-build
           dbt-workarea-env
+
+      # TEMPORARY: Install dependencies for runconfschema and runconf-ui
+      - name: Install dependencies
+        if: success()
+        run: |
+          cd nightly/NFD_DEV* || true
+          source env.sh
+          cd ../..
+          git clone https://github.com/DUNE-DAQ/runconfschema.git
+          cd runconfschema
+          python -m pip install --upgrade pip
+          python -m pip install .
 
       - name: Install Runconf-ui
         if: success()

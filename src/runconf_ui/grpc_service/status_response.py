@@ -1,6 +1,7 @@
-'''
-Add Error/okay response 
-'''
+"""
+Build the common Response message: ok() for success, fail() for failure.
+"""
+
 from runconfschema.common_pb2 import Error, OutcomeFlag, Response
 
 
@@ -13,5 +14,3 @@ def fail(message: str, exc: Exception | None = None) -> Response:
     if exc is not None:
         r.error.CopyFrom(Error(message=str(exc)))
     return r
-
-
