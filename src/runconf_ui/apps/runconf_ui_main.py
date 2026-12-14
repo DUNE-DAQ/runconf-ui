@@ -182,13 +182,85 @@ def context_options(func):
 
 def build_context(
     apparatus: str | None,
+def context_options(func):
+    """Click options describing the RunconfContext (shared by the TUI and the server)."""
+    options = [
+        click.option(
+            "-c",
+            "--config-directory",
+            type=click.Path(),
+            help="Path to your local config directory. This should contain your configs. Can be read from the CONFIG_DIR environment variable.",
+            envvar="CONFIG_DIR",
+            default=Path("base-configs"),
+        ),
+        click.option(
+            "-a",
+            "--apparatus",
+            help="DAQ apparatus to use (e.g. NP02, NP04, NP02_EMU). Can be read from the APPARATUS environment variable.",
+            envvar="APPARATUS",
+        ),
+        click.option(
+            "-o",
+            "--output-directory",
+            type=click.Path(),
+            default=Path("shifter-configs"),
+            show_default=True,
+            help="Directory to save run configs to.",
+        ),
+        click.option(
+            "-t",
+            "--repo-type",
+            type=click.Choice(RepoManagerType.values()),
+            default="remote",
+            help="Type of repository to use (local or remote). Emulation is selected via --apparatus, not here.",
+        ),
+        click.option(
+            "-f",
+            "--config-file-name",
+            help="Config file to find in the ops repo (e.g. <X>.data.xml). Can be read from the SESSION_FILE environment variable.",
+            envvar="SESSION_FILE",
+        ),
+        click.option(
+            "-b",
+            "--base-url",
+            help="URL for the BASE repository. Can be read from the BASE_URL environment variable.",
+            envvar="BASE_URL",
+        ),
+        click.option(
+            "-r",
+            "--ops-url",
+            help="URL for the operations repository. Can be read from the OPERATION_URL environment variable.",
+            envvar="OPERATION_URL",
+        ),
+        click.option(
+            "-d",
+            "--log-level",
+            default="INFO",
+            show_default=True,
+            help="Debug level (INFO, WARNING, DEBUG)",
+        ),
+    ]
+    for option in reversed(options):
+        func = option(func)
+    return func
+
+
+def build_context(
+    apparatus: str | None,
     config_directory: str,
     output_directory: str,
     repo_type: str,
     config_file_name: str | None,
     base_url: str | None,
     ops_url: str | None,
+    config_file_name: str | None,
+    base_url: str | None,
+    ops_url: str | None,
     log_level: LogLevels = "INFO",
+) -> RunconfContext:
+    """Turn the context options into a RunconfContext, filling apparatus defaults.
+
+    :raises click.UsageError: apparatus missing, or remote URLs only partly given
 ) -> RunconfContext:
     """Turn the context options into a RunconfContext, filling apparatus defaults.
 
@@ -201,7 +273,9 @@ def build_context(
 
     repo_type_enum = RepoManagerType.from_string(repo_type)
 
+
     # When we JUST provide the apparatus
+    if repo_type_enum != RepoManagerType.LOCAL:
     if repo_type_enum != RepoManagerType.LOCAL:
         apparatus_vars = (base_url, ops_url, config_file_name)
         if all(v is None for v in apparatus_vars):
@@ -215,6 +289,7 @@ def build_context(
                 "Specify all of --base-url, --ops-url, and --config-file-name together, or omit all three to use apparatus defaults."
             )
 
+    return RunconfContext(
     return RunconfContext(
         apparatus=apparatus,
         conf_directory=Path(config_directory),
@@ -328,6 +403,57 @@ def server_cli(grpc_address: str, wait_for_boot: bool, **context_args):
             print(f"Booted runconf-ui server for {context.apparatus} on {grpc_address}", flush=True)
 
     # The server runs on an asyncio event loop until a frontend quits it
+    run_until_quit(grpc_address, context, grace=1.0, on_started=announce)
+
+
+@click.command()
+@click.option(
+    "-g",
+    "--grpc-address",
+    default="[::]:50051",
+    show_default=True,
+    help="Address to listen on (port 0 picks a free one). Can be read from RUNCONF_GRPC_ADDRESS.",
+    envvar="RUNCONF_GRPC_ADDRESS",
+)
+@click.option(
+    "--wait-for-boot",
+    is_flag=True,
+    help="Don't boot from the options above; wait for a single boot RPC from a "
+    "launcher instead.",
+)
+@context_options
+def server_cli(grpc_address: str, wait_for_boot: bool, **context_args):
+    """Run the runconf-ui gRPC backend until a client sends QUIT or CREATE_QUIT.
+
+    Any number of frontends can connect; they share the one backend and each
+    sees the changes the others make. A frontend closing does not stop the server.
+
+    The server boots itself with the context given by the options (--apparatus,
+    or APPARATUS, is required). With --wait-for-boot it instead waits for a
+    single boot RPC from whoever launched it.
+    Invoked with the runconf-ui-server command.
+    """
+    # Imported here so the TUI alone doesn't need grpc / runconfschema installed
+    from runconf_ui.grpc_service.server import run_until_quit
+
+    context = None if wait_for_boot else build_context(**context_args)
+    host = grpc_address.rsplit(":", 1)[0]
+
+    # Announce only once bound and listening, so a frontend that connects as
+    # soon as it sees the message finds the server.
+    def announce(port: int) -> None:
+        if context is None:
+            print(
+                f"runconf-ui server on {host}:{port}: waiting for a boot request",
+                flush=True,
+            )
+        else:
+            print(
+                f"Booted runconf-ui server for {context.apparatus} on {host}:{port}",
+                flush=True,
+            )
+
+    # The server runs on an asyncio event loop until a client quits it
     run_until_quit(grpc_address, context, grace=1.0, on_started=announce)
 
 
