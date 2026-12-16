@@ -10,9 +10,9 @@ from typing import TypedDict
 
 import click
 
-from runconf_ui import RepoManagerType, RunconfContext, RunconfUIApp, Runconf
-from runconf_ui.textual.textual_grpc_client import TextualRpcBackend, RpcBackendError
-from runconf_ui.grpc_service.server import serve, run_until_quit
+from runconf_ui import RepoManagerType, Runconf, RunconfContext, RunconfUIApp
+from runconf_ui.grpc_service.server import run_until_quit, serve
+from runconf_ui.textual.textual_grpc_client import RpcBackendError, TextualRpcBackend
 from runconf_ui.utils import LogLevels
 
 
@@ -296,47 +296,6 @@ def _run_over_grpc(address: str, **context_args) -> None:
     "--grpc-address",
     default="[::]:50051",
     show_default=True,
-    help="Address to listen on. Can be read from RUNCONF_GRPC_ADDRESS.",
-    envvar="RUNCONF_GRPC_ADDRESS",
-)
-@click.option(
-    "--wait-for-boot",
-    is_flag=True,
-    help="Don't boot from the options above; wait for a single boot RPC from a "
-    "launcher instead.",
-)
-@context_options
-def server_cli(grpc_address: str, wait_for_boot: bool, **context_args):
-    """Run the runconf-ui gRPC backend until a client sends QUIT or CREATE_QUIT.
-
-    Any number of frontends can connect; they share the one backend and each
-    sees the changes the others make. A frontend closing does not stop the server.
-
-    The server boots itself with the context given by the options (--apparatus,
-    or APPARATUS, is required). With --wait-for-boot it instead waits for a
-    single boot RPC from whoever launched it.
-    Frontends then connect with ``runconf-shifter-ui --grpc-address <host:port>``.
-    """
-    context = None if wait_for_boot else build_context(**context_args)
-
-    # Announce only once bound and listening, so a frontend that connects as
-    # soon as it sees the message finds the server.
-    def announce(_port: int) -> None:
-        if context is None:
-            print(f"runconf-ui server on {grpc_address}: waiting for a boot request", flush=True)
-        else:
-            print(f"Booted runconf-ui server for {context.apparatus} on {grpc_address}", flush=True)
-
-    # The server runs on an asyncio event loop until a frontend quits it
-    run_until_quit(grpc_address, context, grace=1.0, on_started=announce)
-
-
-@click.command()
-@click.option(
-    "-g",
-    "--grpc-address",
-    default="[::]:50051",
-    show_default=True,
     help="Address to listen on (port 0 picks a free one). Can be read from RUNCONF_GRPC_ADDRESS.",
     envvar="RUNCONF_GRPC_ADDRESS",
 )
@@ -359,7 +318,6 @@ def server_cli(grpc_address: str, wait_for_boot: bool, **context_args):
     Invoked with the runconf-ui-server command.
     """
     # Imported here so the TUI alone doesn't need grpc / runconfschema installed
-    from runconf_ui.grpc_service.server import run_until_quit
 
     context = None if wait_for_boot else build_context(**context_args)
     host = grpc_address.rsplit(":", 1)[0]

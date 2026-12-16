@@ -1,7 +1,3 @@
-'''
-Textual gRPC client for RunConf UI.
-'''
-
 """
 Client-side stand-in for RunconfUIBackend that talks to RunconfService over gRPC.
 
