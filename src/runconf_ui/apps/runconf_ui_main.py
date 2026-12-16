@@ -11,6 +11,8 @@ from typing import TypedDict
 import click
 
 from runconf_ui import RepoManagerType, Runconf, RunconfContext, RunconfUIApp
+from runconf_ui.grpc_service.server import run_until_quit, serve
+from runconf_ui.textual.textual_grpc_client import RpcBackendError, TextualRpcBackend
 from runconf_ui.utils import LogLevels
 
 
@@ -85,7 +87,7 @@ def get_exit_msg(backend: Runconf) -> str:
     Quick message to return shortcut for run-control that can be sourced
     as a shell script to launch the next DAQ run.
 
-    :param backend: RunconfUIBackend instance to grab config info from
+    :param backend: Runconf instance to grab config info from
     :returns: Command string to run in terminal to launch run-control, or error message
     :rtype: str
     """
@@ -227,18 +229,65 @@ def build_context(
 
 @click.command()
 @context_options
-def cli(**context_args):
+@click.option(
+    "-g",
+    "--grpc-address",
+    default=None,
+    help="Talk to the backend over gRPC. Either host:port of a running "
+    "runconf-ui-server (which owns the context, so the options above are ignored), "
+    "or 'local' to start one in this process. Omit to use the backend directly. "
+    "Can be read from RUNCONF_GRPC_ADDRESS.",
+    envvar="RUNCONF_GRPC_ADDRESS",
+)
+def cli(grpc_address: str | None = None, **context_args):
     """
     Launches the interactive configuration UI and saves selected configurations
     to the specified output directory. Invoked with the runconf-shifter-ui command.
 
     \f
 
+    :param grpc_address: host:port of a runconf-ui-server, 'local', or None
     :param context_args: the context options (see ``context_options``)
     """
-    backend = Runconf(build_context(**context_args))
-    RunconfUIApp(backend).run()
-    print(get_exit_msg(backend))
+    if grpc_address is None:
+        backend = Runconf(build_context(**context_args))
+        RunconfUIApp(backend).run()
+        print(get_exit_msg(backend))
+        return
+
+    _run_over_grpc(grpc_address, **context_args)
+
+
+def _run_over_grpc(address: str, **context_args) -> None:
+    """Run the TUI against a RunconfService instead of an in-process backend."""
+    # Imported here so the plain TUI doesn't need grpc/runconfschema installed
+
+    server = None
+    if address == "local":
+        # The server shares this process with the TUI: keep its logs off the terminal
+        server, _, port = serve(
+            "127.0.0.1:0", build_context(**context_args), log_to_terminal=False
+        )
+        address = f"127.0.0.1:{port}"
+
+    try:
+        backend = TextualRpcBackend(
+            address,
+            log_dir=Path(context_args["output_directory"]),
+            log_level=context_args["log_level"],
+        )
+    except RpcBackendError as e:
+        if server is not None:
+            server.stop(0)
+        raise click.ClickException(str(e)) from e
+
+    try:
+        RunconfUIApp(backend).run()  # type: ignore[arg-type]
+        print(get_exit_msg(backend))  # type: ignore[arg-type]
+    finally:
+        backend.close()
+        if server is not None:
+            server.stop(1).wait()
 
 
 @click.command()
@@ -269,7 +318,6 @@ def server_cli(grpc_address: str, wait_for_boot: bool, **context_args):
     Invoked with the runconf-ui-server command.
     """
     # Imported here so the TUI alone doesn't need grpc / runconfschema installed
-    from runconf_ui.grpc_service.server import run_until_quit
 
     context = None if wait_for_boot else build_context(**context_args)
     host = grpc_address.rsplit(":", 1)[0]
