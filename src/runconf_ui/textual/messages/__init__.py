@@ -10,7 +10,6 @@ from .application_messages import (
     QuitMessage,
     RefreshMessage,
     SaveConfigMessage,
-    SharedStateChangedMessage,
 )
 from .state_messages import (
     ConfigLoadedMessage,
@@ -40,7 +39,6 @@ __all__ = [
     "QuitMessage",
     "RefreshMessage",
     "SaveConfigMessage",
-    "SharedStateChangedMessage",
     # State change messages
     "StateChangeMessage",
     "ValueChangedMessage",
